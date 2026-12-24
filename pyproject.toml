@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ratchet-cbom"
+description = "Find quantum-breakable cryptography in a codebase and get a CycloneDX CBOM out of it"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dynamic = ["version"]
+
+[project.optional-dependencies]
+triage = ["anthropic"]
+
+[project.scripts]
+ratchet = "ratchet:main"
+
+[tool.setuptools]
+py-modules = ["ratchet"]
+
+[tool.setuptools.dynamic]
+version = { attr = "ratchet.VERSION" }

@@ -37,10 +37,22 @@ Being unsure is useful information and I would rather discuss it than review a g
 Every detection change needs a fixture in `tests/fixtures` that would have caught the
 bug, committed in the same PR. A rule without a fixture will be asked for one.
 
+Fixtures are ordinary source files. A trailing comment says what a line must produce:
+
+```python
+hashlib.new("SHA-1")  # expect: SHA-1
+record.md5()
+```
+
+The comparison is exact, so a line with no marker that produces a finding is a failure too.
+Add the near miss next to the hit. Never commit a private key, even a throwaway one. The
+tests generate those with `openssl`.
+
 Precision matters more than recall for anything that gates CI or generates a pull
 request. Recall matters more for the inventory. These are separate code paths with
 separate thresholds, and a change that improves one at the cost of the other should
-say so explicitly.
+say so explicitly. In the code that line is `Finding.gates`: imports, unresolved findings
+and model suggestions go in the inventory and never fail a build.
 
 ## Known limitations
 
