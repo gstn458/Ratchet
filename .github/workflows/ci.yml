@@ -24,15 +24,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - uses: actions/checkout@v4
+        with:
+          repository: CycloneDX/specification
+          ref: 55343ba19dee1785acf1ce9191540d5fd7b590db   # tag 1.6
+          path: cyclonedx
+          sparse-checkout: schema
       - run: pip install jsonschema
       - name: Validate CBOMs against the official schema
         run: |
-          mkdir schema
-          for f in bom-1.6 spdx jsf-0.82; do
-            curl -sSfo "schema/$f.schema.json" "https://raw.githubusercontent.com/CycloneDX/specification/1.6/schema/$f.schema.json"
-          done
           python ratchet.py tests/fixtures --cbom fixtures.json
-          python tests/validate_schema.py schema fixtures.json paramiko-cbom.json
+          python tests/validate_schema.py cyclonedx/schema fixtures.json paramiko-cbom.json
   ratchet:
     runs-on: ubuntu-latest
     steps:
