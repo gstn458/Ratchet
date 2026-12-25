@@ -2,16 +2,16 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:7bf66647-32f5-4693-83f4-8e285019b0a2",
+  "serialNumber": "urn:uuid:893e8714-9470-45a9-b4e9-f0deb9b19dd5",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-25T05:51:43.589168+00:00",
+    "timestamp": "2026-12-25T10:43:07.082114+00:00",
     "tools": {
       "components": [
         {
           "type": "application",
           "name": "ratchet",
-          "version": "0.3.0"
+          "version": "0.4.0"
         }
       ]
     },
@@ -23,7 +23,7 @@
     "properties": [
       {
         "name": "ratchet:files_scanned",
-        "value": "46"
+        "value": "47"
       }
     ]
   },
@@ -84,7 +84,7 @@
         },
         {
           "name": "ratchet:rationale",
-          "value": "Sweet32 birthday attacks. Deprecated by NIST after 2023."
+          "value": "Sweet32 birthday attacks. NIST disallows it for encryption after 2023."
         },
         {
           "name": "ratchet:source",
@@ -144,7 +144,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 197; NIST PQC call for proposals, security strength categories"
+          "value": "FIPS 197; NIST IR 8547 table 6"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -225,6 +225,10 @@
           "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
         },
         {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
+        },
+        {
           "name": "ratchet:recommended_replacement",
           "value": "ML-KEM-768, ideally hybrid X25519+ML-KEM during transition"
         },
@@ -281,6 +285,10 @@
         {
           "name": "ratchet:source",
           "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
+        },
+        {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -341,6 +349,10 @@
           "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
         },
         {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
+        },
+        {
           "name": "ratchet:recommended_replacement",
           "value": "ML-KEM-768, ideally hybrid X25519+ML-KEM during transition"
         },
@@ -397,6 +409,10 @@
         {
           "name": "ratchet:source",
           "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
+        },
+        {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -487,6 +503,10 @@
           "value": "FIPS 186-5; NIST IR 8547"
         },
         {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
+        },
+        {
           "name": "ratchet:recommended_replacement",
           "value": "ML-DSA-65 (FIPS 204), or SLH-DSA if you need hash-based"
         },
@@ -543,6 +563,10 @@
         {
           "name": "ratchet:source",
           "value": "FIPS 186-5; NIST IR 8547"
+        },
+        {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -617,6 +641,10 @@
         {
           "name": "ratchet:source",
           "value": "FIPS 186-5; RFC 8032; NIST IR 8547"
+        },
+        {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -907,6 +935,10 @@
           "value": "FIPS 186-5; RFC 8017; NIST IR 8547"
         },
         {
+          "name": "ratchet:transition",
+          "value": "NIST: deprecated after 2030, disallowed after 2035"
+        },
+        {
           "name": "ratchet:recommended_replacement",
           "value": "ML-KEM-768 for key establishment, ML-DSA-65 for signatures"
         },
@@ -991,7 +1023,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "NIST SP 800-131A Rev. 2; FIPS 180-4"
+          "value": "NIST SP 800-131A Rev. 2; NIST IR 8547 table 8; Leurent and Peyrin, USENIX Security 2020"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1098,7 +1130,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 180-4; NIST PQC call for proposals, security strength categories"
+          "value": "FIPS 180-4; NIST IR 8547 table 8"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1160,7 +1192,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 180-4; NIST PQC call for proposals, security strength categories"
+          "value": "FIPS 180-4; NIST IR 8547 table 8"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1188,7 +1220,8 @@
           ],
           "cryptoFunctions": [
             "digest"
-          ]
+          ],
+          "nistQuantumSecurityLevel": 5
         },
         "oid": "2.16.840.1.101.3.4.2.3"
       },
@@ -1246,7 +1279,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 180-4"
+          "value": "FIPS 180-4; NIST IR 8547 table 8"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1429,7 +1462,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "RFC 7748; NIST IR 8547"
+          "value": "RFC 7748; Shor, SIAM J. Comput. 26(5), 1997"
         },
         {
           "name": "ratchet:recommended_replacement",

@@ -36,7 +36,7 @@ class Fixtures(unittest.TestCase):
     def test_every_line(self):
         checked = 0
         for kind in ("python", "go", "java", "js", "config", "c", "csharp", "rust", "ruby", "php", "swift",
-                     "infra"):
+                     "infra", "shell"):
             root = os.path.join(FIXTURES, kind)
             scan = ratchet.walk(root)
             self.assertEqual(scan.skipped, [])
@@ -45,7 +45,7 @@ class Fixtures(unittest.TestCase):
                     found = {(f.line, f.label) for f in scan.findings if f.path == name}
                     self.assertEqual(found, expected(os.path.join(root, name)))
                     checked += 1
-        self.assertGreater(checked, 29)
+        self.assertGreater(checked, 38)
 
     def test_keys_and_certificates(self):
         scan = ratchet.walk(os.path.join(FIXTURES, "keys"))
@@ -148,6 +148,71 @@ class Regressions(unittest.TestCase):
         self.assertEqual(scan_text("package.json", '{"KeySpec": "RSA_2048"}').files, 0)
         self.assertEqual(scan_text("a.json", '{"Type": "AWS::KMS::Key", "KeySpec": "RSA_2048"}').files, 1)
 
+    def test_python_constants_from_other_files(self):
+        files = {
+            "app/settings.py": "ALG = 'md5'\nBITS = 3072\nTWICE = 1024\nTWICE = 2048\ndef f():\n    INNER = 512\n",
+            "app/sub/a.py": "import rsa\nfrom ..settings import BITS\nrsa.newkeys(BITS)\n",
+            "app/b.py": "import hashlib\nfrom app import settings\nhashlib.new(settings.ALG)\n",
+            "app/c.py": "import rsa\nimport app.settings as s\nrsa.newkeys(s.TWICE)\nrsa.newkeys(s.INNER)\n",
+            "app/d.py": "import rsa\nfrom app.settings import BITS\ndef f(BITS):\n    rsa.newkeys(BITS)\n",
+            "app/e.py": "import rsa\nfrom ....settings import BITS\nrsa.newkeys(BITS)\n",
+        }
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+                with open(os.path.join(root, name), "w") as fh:
+                    fh.write(text)
+            found = {f.path: f.label for f in ratchet.walk(root).findings}
+        self.assertEqual(found, {"app/sub/a.py": "RSA-3072", "app/b.py": "MD5", "app/c.py": "RSA",
+                                 "app/d.py": "RSA", "app/e.py": "RSA"})
+
+    def test_constants_outside_the_scanned_tree_are_not_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "scan"))
+            for name, text in (("settings.py", "BITS = 512\n"),
+                               ("scan/a.py", "import rsa\nfrom settings import BITS\nrsa.newkeys(BITS)\n"),
+                               ("scan/b.py", "import rsa\nfrom ..settings import BITS\nrsa.newkeys(BITS)\n")):
+                with open(os.path.join(root, name), "w") as fh:
+                    fh.write(text)
+            os.mkdir(os.path.join(root, "outside"))
+            with open(os.path.join(root, "outside", "conf.py"), "w") as fh:
+                fh.write("BITS = 512\n")
+            os.symlink(os.path.join(root, "outside"), os.path.join(root, "scan", "linked"))
+            with open(os.path.join(root, "scan", "c.py"), "w") as fh:
+                fh.write("import rsa\nfrom linked.conf import BITS\nrsa.newkeys(BITS)\n")
+            labels = {f.label for f in ratchet.walk(os.path.join(root, "scan")).findings}
+        self.assertEqual(labels, {"RSA"})
+
+    def test_shell_command_over_several_lines(self):
+        found = scan_text("a.sh", "true\nopenssl req \\\n  -newkey rsa:4096 \\\n  -sha1\n").findings
+        self.assertEqual([(f.line, f.label) for f in found], [(2, "RSA-4096"), (2, "SHA-1")])
+
+    def test_shell_variable_set_twice_is_not_trusted(self):
+        for other in ("for BITS in 1 2; do", "  b) BITS=$OPTARG ;;", "read -r BITS", "BITS=1024"):
+            self.assertEqual(self.labels("a.sh", f"BITS=2048\n{other}\nopenssl genrsa $BITS\n"), ["RSA"], other)
+        self.assertEqual(self.labels("a.sh", "shasum=$(cat f)\n"), [])
+
+    def test_one_hostile_file_does_not_stop_the_scan(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in (("a.py", "f(" * 100000), ("b.py", "import rsa\nrsa.newkeys(2048)\n")):
+                with open(os.path.join(root, name), "w") as fh:
+                    fh.write(text)
+            scan = ratchet.walk(root)
+        self.assertEqual([f.label for f in scan.findings], ["RSA-2048"])
+        self.assertEqual([path for path, _ in scan.skipped], ["a.py"])
+
+    def test_vendored_code_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.makedirs(os.path.join(root, "vendor"))
+            with open(os.path.join(root, "vendor", "a.py"), "w") as fh:
+                fh.write("import rsa\nrsa.newkeys(2048)\n")
+            self.assertEqual(ratchet.walk(root).findings, [])
+            self.assertEqual([f.label for f in ratchet.walk(root, vendored=True).findings], ["RSA-2048"])
+
+    def test_stray_backtick_does_not_hide_the_file(self):
+        text = "const c = require('crypto');\nconst s = `${a}`;\n// fine\nconst j = <p>it`s</p>;\nc.createHash('md5');\n"
+        self.assertEqual(self.labels("a.jsx", text), ["MD5"])
+
     def test_exclude(self):
         scan = ratchet.walk(FIXTURES, ["keys", "js/*", "*.java"])
         self.assertFalse([f.path for f in scan.findings
@@ -165,10 +230,11 @@ class Registry(unittest.TestCase):
 
     def test_buckets_from_contributing(self):
         by = {s: {k for k, v in ratchet.ALGORITHMS.items() if v["quantum"] == s} for s in ("broken", "safe")}
-        self.assertEqual(by["broken"], {"RSA", "ECDSA", "ECDH", "Ed25519", "Ed448", "X25519", "X448", "DH", "DSA", "ElGamal"})
-        self.assertEqual(by["safe"], {"ML-KEM", "ML-DSA", "SLH-DSA"})
+        self.assertEqual(by["broken"], {"RSA", "ECDSA", "ECDH", "Ed25519", "Ed448", "X25519", "X448", "DH", "DSA", "ElGamal",
+                                        "SM2", "GOST-34.10"})
+        self.assertEqual(by["safe"], {"ML-KEM", "ML-DSA", "SLH-DSA", "LMS", "XMSS"})
         weak = {k for k, v in ratchet.ALGORITHMS.items() if v["classical"] == "broken" and "protocol" not in v}
-        self.assertEqual(weak, {"MD5", "SHA-1", "DES", "3DES", "RC4", "MD2", "MD4", "Blowfish", "RC2"})
+        self.assertEqual(weak, {"MD5", "SHA-1", "DES", "3DES", "RC4", "MD2", "MD4", "Blowfish", "RC2", "CAST5", "IDEA"})
 
 
 if __name__ == "__main__":

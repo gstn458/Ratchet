@@ -1,0 +1,4 @@
+build:
+  script:
+    - openssl genrsa -out k 2048 # expect: RSA-2048
+    - echo done

@@ -19,10 +19,10 @@ Any pull request touching the registry must state, for each entry it adds or cha
 The three buckets are not interchangeable and a PR that blurs them will be rejected:
 
 **Quantum broken.** Shor's algorithm defeats it outright. RSA, ECDSA, ECDH, Ed25519,
-X25519, finite-field Diffie-Hellman, DSA, ElGamal.
+X25519, finite-field Diffie-Hellman, DSA, ElGamal, SM2, GOST R 34.10.
 
 **Already broken.** Weak today, independent of quantum. MD2, MD4, MD5, SHA-1, DES,
-3DES, RC2, RC4, Blowfish.
+3DES, RC2, RC4, Blowfish, CAST5, IDEA.
 These are usually the more urgent finding, and conflating them with the first bucket
 is the most common mistake people make in this space.
 

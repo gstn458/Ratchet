@@ -11,7 +11,8 @@ Most organizations cannot currently answer the first question that follows from 
 this, which is where their cryptography actually lives.
 
 Ratchet answers that question for source code, for the keys and certificates checked in
-next to it, for TLS and SSH configuration, and for infrastructure definitions.
+next to it, for TLS and SSH configuration, for infrastructure definitions, and for the
+commands in build scripts that generate keys.
 
 ## Install
 
@@ -43,13 +44,14 @@ python3 ratchet.py /path/to/repo --exclude tests --exclude '*_test.go'
 | Keys and certificates | PEM, DER, OpenSSH and JKS, with key sizes and certificate dates |
 | Configuration | nginx, Apache, HAProxy, OpenSSL and OpenSSH |
 | Infrastructure | Terraform, CloudFormation, cert-manager: key specs and minimum TLS versions |
+| Scripts | `openssl`, `ssh-keygen`, `keytool`, `certbot` and checksum commands in shell scripts, Dockerfiles, Makefiles and CI definitions |
 
 JOSE algorithm names such as `RS256`, and TLS cipher suite names, are recognized in every
 language.
 
 ## What it found on real repositories
 
-paramiko, the Python SSH library, at `e930732` without its tests, 46 files scanned. The
+paramiko, the Python SSH library, at `e930732` without its tests, 47 files scanned. The
 full CBOM is in [paramiko-cbom.json](paramiko-cbom.json). Curves are folded together here:
 
 ```
@@ -143,9 +145,10 @@ Check the version each patch says it needs. OpenSSH before 9.9 and OpenSSL befor
 not know the new names, and the service will refuse to start. Go files are only patched
 when `go.mod` declares 1.24 or newer.
 
-The nginx and OpenSSH patches have been run against nginx 1.31 with OpenSSL 3.6 and
-OpenSSH 10.6. A current client moved to the hybrid group, and a client limited to the
-classical ones still connected. The others have not been tested against a live service.
+Each kind of patch has been run against a live service: nginx 1.31, Apache 2.4.66, HAProxy
+3.2, OpenSSH 10.6, an OpenSSL 3.5 server reading a patched `openssl.cnf`, and a Go 1.27
+server. A current client moved to the hybrid group, and a client limited to the classical
+ones still connected.
 
 That is as far as mechanical changes safely go. Replacing a signature algorithm or a direct
 RSA call changes wire formats, stored data and the other end of the connection. Ratchet
@@ -174,11 +177,13 @@ Answers are attached as notes. They do not change what a finding is and no gate 
 Python goes through the standard library `ast` module. Names are resolved through imports
 and aliases, so `from cryptography.hazmat.primitives.asymmetric import ec` followed by
 `ec.generate_private_key(...)` is found, and an unrelated object with an `md5()` method is
-not. Key sizes and curves are read from arguments and from constants in the same file.
+not. Key sizes and curves are read from arguments and from constants, including constants
+imported from another file of the scanned tree.
 
 The other languages have no parser here. A small lexer separates code from comments and
 strings, imports decide which rules apply, and argument lists are split properly, so calls
-can span lines.
+can span lines. Constants in the same file are followed, C `#define`s among them. Terraform
+variables take their defaults, and locals their values, from the same directory.
 
 An import on its own is reported only when no use of it turned up in the same file. It goes
 in the inventory but does not trip a gate, because a type annotation is not a key exchange.
@@ -197,7 +202,10 @@ CycloneDX 1.6, checked against the official schema in CI. Algorithms and certifi
 `nistQuantumSecurityLevel` is 0 for anything Shor breaks or that is already broken, the NIST
 category where the parameter set has one, and absent otherwise. Every occurrence carries a
 file and line. Rationale, primary source and recommended replacement are attached as
-properties, and files that could not be scanned are listed in the metadata.
+properties, and files that could not be scanned are listed in the metadata. So is NIST's
+timetable from [IR 8547](https://csrc.nist.gov/pubs/ir/8547/final), for the algorithms it
+names: deprecated after 2030, disallowed after 2035. It does not name X25519, which
+therefore carries no date. X25519 is quantum broken all the same.
 
 Key material is never copied into the output.
 
@@ -218,24 +226,29 @@ An EC key by itself does not say whether it signs or agrees. Ratchet guesses fro
 of the file and falls back to ECDSA. Both are quantum broken, but the replacements differ.
 The same goes for EC keys and certificates on disk.
 
-Only Python is really parsed. In C, macros are not expanded, and code disabled by `#if` is
-reported like any other. In Rust, a call that needs type inference to understand is missed.
-Code inside JavaScript template literals is not read. In Terraform and CloudFormation,
-variables and provider defaults are not resolved, so a key with no written algorithm is not
-reported.
+Only Python is really parsed. In C, a `#define` that is a plain number or string is
+followed and other macros are not, and code disabled by `#if` is reported like any other. In
+Rust, a call that needs type inference to understand is missed. In Terraform, `.tfvars`
+files, module inputs and provider defaults are not read, so a variable's default is reported
+even where a deployment overrides it. CloudFormation parameters are not resolved.
+
+Commands are found where a shell would run them. A command built up in a variable, or
+started from a program with something like `subprocess.run`, is not. A checksum such as
+`sha1sum` is reported even when it only checks a download.
 
 PHP's `openssl_sign` takes any kind of key, so it is listed as unresolved.
 
-Names are resolved within one file. A constant imported from another file is unresolved, and
-a key size set elsewhere is not found.
+Outside Python, names are resolved within one file. A constant defined in another file is
+unresolved, and a key size set there is not found.
 
-Algorithms outside the registry are not reported, among them Salsa20, Whirlpool, IDEA, CAST5
-and the SM and GOST families. In configuration, keyword groups such as `HIGH`, and software defaults
-that are never written down, are not expanded.
+Algorithms outside the registry are not reported, among them Whirlpool, SEED, ARIA and the
+GOST ciphers and hashes. HQC is not there because NIST has not published its standard yet. In
+configuration, keyword groups such as `HIGH` are listed as unresolved, because the installed
+OpenSSL decides what they mean. Software defaults that are never written down are not found.
 
 `vendor`, `node_modules`, `testdata`, `build`, `dist`, virtual environments and hidden
-directories are skipped, along with symbolic links. Vendored code is still code you ship,
-so scan it separately if it matters to you.
+directories are skipped, along with symbolic links. Vendored code is still code you ship:
+`--include-vendored` scans `vendor`, `node_modules` and `site-packages` too.
 
 Encrypted keys and PKCS #12 keystores are listed but not opened. JKS keystores give up their
 certificates without a password, and secret keys inside them stay unread. Hardware security
