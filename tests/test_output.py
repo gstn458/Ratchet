@@ -6,6 +6,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -255,6 +256,17 @@ class Triage(TempRepo):
             code, _, err = run(self.root, "--triage")
         self.assertEqual(code, 2)
         self.assertIn("pip install anthropic", err)
+
+
+class Terminal(unittest.TestCase):
+    def test_characters_the_terminal_cannot_show(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "a.py"), "w", encoding="utf-8") as fh:
+                fh.write("import hashlib\nhashlib.md5('\u4e2d'.encode())\n")
+            run = subprocess.run([sys.executable, os.path.abspath(ratchet.__file__), root], capture_output=True,
+                                 env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(b"\\u4e2d", run.stdout)
 
 
 class Docs(unittest.TestCase):

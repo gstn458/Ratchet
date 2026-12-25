@@ -56,10 +56,10 @@ full CBOM is in [paramiko-cbom.json](paramiko-cbom.json). Curves are folded toge
 
 ```
 QUANTUM VULNERABLE
+  RSA       8 occurrences
   ECDSA     8 occurrences
   ECDH      8 occurrences
   X25519    7 occurrences
-  RSA       6 occurrences
   Ed25519   4 occurrences
 ALREADY BROKEN
   SHA-1     7 occurrences
@@ -68,7 +68,7 @@ ALREADY BROKEN
 POST-QUANTUM
   ML-KEM-768  3 occurrences
 
-33 quantum-vulnerable findings across 7 files: 27 uses, 6 bare imports.
+35 quantum-vulnerable findings across 7 files: 29 uses, 6 bare imports.
 ```
 
 It also lists eight modular exponentiations in `kex_gex.py` and `kex_group14.py`, which is
@@ -241,7 +241,7 @@ PHP's `openssl_sign` takes any kind of key, so it is listed as unresolved.
 Outside Python, names are resolved within one file. A constant defined in another file is
 unresolved, and a key size set there is not found.
 
-Algorithms outside the registry are not reported, among them Whirlpool, SEED, ARIA and the
+Algorithms outside the registry are not reported, among them Whirlpool, SEED, ARIA, SHA-512/256 and the
 GOST ciphers and hashes. HQC is not there because NIST has not published its standard yet. In
 configuration, keyword groups such as `HIGH` are listed as unresolved, because the installed
 OpenSSL decides what they mean. Software defaults that are never written down are not found.

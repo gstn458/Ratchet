@@ -916,6 +916,9 @@ def ssh_alg(s):
 _PYCA = "cryptography.hazmat.primitives."
 PY_MODULES = {
     _PYCA + "asymmetric.rsa": "RSA",
+    _PYCA + "asymmetric.padding.PKCS1v15": "RSA",
+    _PYCA + "asymmetric.padding.PSS": "RSA",
+    _PYCA + "asymmetric.padding.OAEP": "RSA",
     _PYCA + "asymmetric.ec": "EC",
     _PYCA + "asymmetric.dh": "DH",
     _PYCA + "asymmetric.dsa": "DSA",
@@ -1605,8 +1608,45 @@ def go_packages(src):
                 yield (s.group(1) or "").strip(), s.group(2), m.start(1) + s.start(2)
 
 
+def go_function(src, offset):
+    """The function around offset, or as much of it as fits in a window."""
+    window = 20000
+    start = src.bare.rfind("\nfunc ", max(0, offset - window), offset)
+    end = src.bare.find("\n}", offset, offset + window)
+    return src.bare[max(start, offset - window, 0):end if end >= 0 else offset + window]
+
+
+_GO_AGREEMENT = re.compile(r"\.(?:ScalarMult|ECDH)\s*\(\s*[^)\s]")
+_GO_X509_SIGNATURE = r"(?:MD[25]|SHA\d+)WithRSA(?:PSS)?|(?:EC)?DSAWithSHA\d+|PureEd25519"
+
+
+def go_named(src, package, local):
+    """Algorithms chosen by naming a constant or calling a method, not by calling their package."""
+    at = rf"(?<![\w.]){re.escape(local)}\."
+    if package == "crypto":
+        for m in src.find(at + r"((?:MD[45]|SHA|RIPEMD|BLAKE2)\w*)\b"):
+            src.add_all(hash_alg(m.group(1)), m.start(), "reference")
+    if package == "crypto/x509":
+        for m in src.find(at + rf"({_GO_X509_SIGNATURE})\b"):
+            name = m.group(1)
+            src.add("Ed25519" if "Ed25519" in name else "ECDSA" if name.startswith("ECDSA")
+                    else "DSA" if name.startswith("DSA") else "RSA", m.start(), kind="reference")
+            for digest in re.findall(r"MD[25]|SHA\d+", name):
+                src.add_all(hash_alg(digest), m.start(), "reference")
+    if package == "crypto/elliptic":
+        for m in src.find(at + r"(?:GenerateKey|(?:Un)?[mM]arshal(?:Compressed)?)\s*\("):
+            agrees = _GO_AGREEMENT.search(go_function(src, m.start()))
+            src.add("ECDH" if agrees else ec_role(src.code), m.start())
+
+
 def scan_go(path, text):
     src = Source(path, text, "go")
+    packages = {package: alias or package.rsplit("/", 1)[-1] for alias, package, _ in go_packages(src)}
+    if packages.keys() & {"crypto/ecdh", "crypto/ecdsa", "crypto/elliptic"}:
+        x25519 = packages.get("golang.org/x/crypto/curve25519")
+        for m in _GO_AGREEMENT.finditer(src.bare):
+            if not x25519 or not src.bare.endswith(x25519, 0, m.start()):
+                src.add("ECDH", m.start())
     for alias, package, offset in go_packages(src):
         local = alias or re.sub(r"^v\d+$", "", package.rsplit("/", 1)[-1]) or package.split("/")[-2]
         algo = GO_IMPORTS.get(package)
@@ -1616,6 +1656,8 @@ def scan_go(path, text):
                 rest = src.bare[m.end():m.end() + 1]
                 args = src.arguments(m.end() + 1) if rest == "(" else []
                 a, params = go_call(algo, package, m.group(1), args)
+                if a == "ECDSA" and m.group(1) == "GenerateKey" and _GO_AGREEMENT.search(go_function(src, m.start())):
+                    a = "ECDH"      # an ephemeral key, used for agreement a few lines further on
                 context = src.bare[max(0, m.start() - 40):m.start()]
                 if a in ("MD5", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512", "SHA-3") \
                         and re.search(r"\bhmac\.New\(\s*$", context):
@@ -1624,6 +1666,7 @@ def scan_go(path, text):
                 found = True
             if not found:
                 src.add(algo, offset, kind="import")
+        go_named(src, package, local)
         if package == "crypto/tls":
             for m in src.find(rf"\b(?:Min|Max)Version\s*[:=]+\s*{re.escape(local)}\.Version(SSL30|TLS10|TLS11)\b"):
                 src.add_all(protocol_alg(m.group(1)), m.start(), "config")
@@ -1819,6 +1862,12 @@ def scan_node_crypto(src, role):
             src.add_all(algs, m.start())
             if not algs:
                 src.unresolved(m.start(), what, name)
+    for m, args in src.calls(rf"{b}crypto\.(sign|verify)"):
+        name = src.literal(args[0]) if len(args) > 2 else None
+        if name and re.search(r"\bRSA_PKCS1_", args[2]):
+            src.add_all([("RSA", None)] + hash_alg(re.sub(r"(?i)^rsa-", "", name)), m.start())
+        elif name:
+            js_signature(src, m, name, m.group(1))
     for m, args in src.calls(rf"{b}{named}(generateKeyPair(?:Sync)?)"):
         if not args:
             continue
@@ -1904,6 +1953,11 @@ def scan_js(path, text):
             src.add("Ed25519", m.start())
         for m in src.find(r"\bforge\.md\.(md5|sha1|sha256|sha384|sha512)\b"):
             src.add_all(hash_alg(m.group(1)), m.start())
+        for m in src.find(r"\bforge\.(des|rc2|aes)\.(?:(?:create|start)\w+|Algorithm)\b"):
+            src.add_all(cipher_alg(m.group(1)), m.start())
+        if "crypto" not in imported:
+            for m, args in src.calls(r"\bforge\.cipher\.create(?:Dec|C)ipher"):
+                src.add_all(cipher_alg(src.literal(args[0]) or "") if args else [], m.start())
     if "tweetnacl" in imported:
         for m in src.find(r"\bnacl\.(sign|box|scalarMult)\b"):
             src.add("Ed25519" if m.group(1) == "sign" else "X25519", m.start())
@@ -3999,6 +4053,10 @@ def main(argv=None):
             print(f"cannot read baseline {args.baseline}: {e}", file=sys.stderr)
             return 2
 
+    for stream in (sys.stdout, sys.stderr):
+        # Scanned code can hold characters this terminal has no way to show.
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     scan = walk(args.path, args.exclude, args.include_vendored)
     if args.fix:
         return main_fix(args, scan)
