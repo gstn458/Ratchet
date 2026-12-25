@@ -1,0 +1,7 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+spec:
+  privateKey:
+    rotationPolicy: Always
+    algorithm: ECDSA # expect: ECDSA-P-384
+    size: 384

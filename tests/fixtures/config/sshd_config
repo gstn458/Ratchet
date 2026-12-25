@@ -1,0 +1,5 @@
+KexAlgorithms curve25519-sha256,diffie-hellman-group14-sha1  # expect: X25519, DH-2048, SHA-1
+HostKeyAlgorithms ssh-ed25519,rsa-sha2-512,ecdsa-sha2-nistp256  # expect: Ed25519, RSA, ECDSA-P-256
+Ciphers aes256-gcm@openssh.com,3des-cbc,chacha20-poly1305@openssh.com  # expect: AES-256, 3DES, ChaCha20
+MACs hmac-sha2-256-etm@openssh.com,hmac-sha1  # expect: HMAC-SHA-256, HMAC-SHA-1
+#KexAlgorithms diffie-hellman-group1-sha1

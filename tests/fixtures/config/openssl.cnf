@@ -1,0 +1,5 @@
+[req]
+default_md = sha1  # expect: SHA-1
+[system_default_sect]
+MinProtocol = TLSv1  # expect: TLSv1.0
+Groups = P-256  # expect: ECDH-P-256

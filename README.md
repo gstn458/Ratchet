@@ -2,14 +2,16 @@
 
 Find quantum-breakable cryptography in a codebase and get a CycloneDX CBOM out of it.
 
-Executive Order 14412 gives federal agencies until 31 December 2030 to migrate key
-establishment and 31 December 2031 for digital signatures, and directs CISA and NIST
-to publish minimum elements for a Cryptographic Bill of Materials. A proposed FAR rule
-extends the underlying requirement to federal contractors. Most organizations cannot
-currently answer the first question that follows from any of this, which is where their
-cryptography actually lives.
+[Executive Order 14412](https://www.federalregister.gov/documents/2026/06/25/2026-12909/securing-the-nation-against-advanced-cryptographic-attacks)
+gives federal agencies until 31 December 2030 to move high value assets and high impact
+systems to post-quantum key establishment, and until 31 December 2031 for digital
+signatures. It directs CISA, with NIST, to publish minimum elements for a Cryptographic
+Bill of Materials, and the FAR Council to extend the requirement to covered contractors.
+Most organizations cannot currently answer the first question that follows from any of
+this, which is where their cryptography actually lives.
 
-Ratchet answers that question for source code.
+Ratchet answers that question for source code, for the keys and certificates checked in
+next to it, for TLS and SSH configuration, and for infrastructure definitions.
 
 ## Install
 
@@ -19,90 +21,240 @@ There is nothing to install. Python 3.9 or newer, standard library only.
 python3 ratchet.py /path/to/repo
 python3 ratchet.py /path/to/repo --cbom cbom.json
 python3 ratchet.py /path/to/repo --json > cbom.json
-python3 ratchet.py /path/to/repo --fail-on-vulnerable   # exit 1 for CI
+python3 ratchet.py /path/to/repo --exclude tests --exclude '*_test.go'
 ```
+
+`pip install .` works too, and gives you a `ratchet` command.
+
+## What it reads
+
+| | |
+|---|---|
+| Python | `cryptography`, PyCryptodome, `hashlib`, `hmac`, `ssl`, `rsa`, `ecdsa`, PyNaCl, paramiko keys |
+| Go | the standard `crypto` packages, `x/crypto`, `crypto/tls` settings, golang-jwt, circl |
+| C, C++, Objective-C | OpenSSL, libsodium, mbed TLS, wolfSSL, Windows CNG, CommonCrypto |
+| Rust | RustCrypto and dalek crates, ring, aws-lc-rs, openssl, jsonwebtoken |
+| C# | `System.Security.Cryptography`, `SslProtocols`, `SecurityAlgorithms`, BouncyCastle |
+| Java, Kotlin, Scala, Groovy | JCA `getInstance` calls, BouncyCastle, java-jwt, jjwt, Guava and commons-codec hashes |
+| JavaScript, TypeScript, Vue, Svelte | Node `crypto`, WebCrypto, node-rsa, elliptic, noble, forge, crypto-js, tweetnacl |
+| PHP | `hash`, `openssl_*`, `sodium_*`, phpseclib |
+| Ruby | `OpenSSL`, `Digest`, RbNaCl, ed25519 |
+| Swift | CryptoKit, CommonCrypto, Security framework key types |
+| Keys and certificates | PEM, DER, OpenSSH and JKS, with key sizes and certificate dates |
+| Configuration | nginx, Apache, HAProxy, OpenSSL and OpenSSH |
+| Infrastructure | Terraform, CloudFormation, cert-manager: key specs and minimum TLS versions |
+
+JOSE algorithm names such as `RS256`, and TLS cipher suite names, are recognized in every
+language.
 
 ## What it found on real repositories
 
-paramiko, the Python SSH library, 70 files scanned:
+paramiko, the Python SSH library, at `e930732` without its tests, 46 files scanned. The
+full CBOM is in [paramiko-cbom.json](paramiko-cbom.json). Curves are folded together here:
 
 ```
 QUANTUM VULNERABLE
-  X25519    9 occurrences
-  ECDSA     7 occurrences
-  RSA       5 occurrences
-  Ed25519   2 occurrences
+  ECDSA     8 occurrences
+  ECDH      8 occurrences
+  X25519    7 occurrences
+  RSA       6 occurrences
+  Ed25519   4 occurrences
 ALREADY BROKEN
-  SHA-1     3 occurrences
-  MD5       1 occurrence
+  SHA-1     7 occurrences
+  MD5       5 occurrences
+  3DES      4 occurrences
+POST-QUANTUM
+  ML-KEM-768  3 occurrences
 
-23 quantum-vulnerable call sites across 10 files.
+33 quantum-vulnerable findings across 7 files: 27 uses, 6 bare imports.
 ```
 
-golang-jwt/jwt, 46 files scanned: 14 quantum-vulnerable call sites across 13 files,
-including an RSA-2048 key generation the scanner picked the key size out of.
+It also lists eight modular exponentiations in `kex_gex.py` and `kex_group14.py`, which is
+paramiko's hand-written Diffie-Hellman.
+
+golang-jwt/jwt at `fbcecfe` without its tests, 28 files scanned: 21 quantum-vulnerable
+findings across 8 files, next to the ML-DSA support it already has.
 
 Neither of these is a criticism of either library. Both are doing exactly what every
 library does today. That is the point.
 
+## In continuous integration
+
+Failing on everything is only useful once you have nothing left. Until then, stop the
+number going up:
+
+```
+python3 ratchet.py . --cbom baseline.json                       # once, then commit it
+python3 ratchet.py . --baseline baseline.json --fail-on-new     # exit 1 if any was added
+python3 ratchet.py . --fail-on-vulnerable                       # exit 1 if there is any
+```
+
+Comparison is by algorithm and file, so moving code within a file is not a change.
+Write the baseline again after upgrading Ratchet, because a newer version finds more.
+`--markdown FILE` writes a summary with the difference in it.
+
+As a GitHub Action, no baseline file is needed. It scans the base commit of the pull
+request and shows the change as a check:
+
+```yaml
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  ratchet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: gstn458/Ratchet@main
+        with:
+          fail-on: new        # or any, or never
+          exclude: |
+            tests
+```
+
+Exit codes: 0 is clean, 1 means a gate failed, 2 means Ratchet could not do what was asked.
+
+For findings in GitHub code scanning, `--sarif FILE`, or `sarif: FILE` in the Action, writes
+SARIF 2.1.0 for `github/codeql-action/upload-sarif`.
+
+A finding that has been looked at and is staying can be marked where it is, on the same
+line or in a comment on the line above. A reason is required:
+
+```python
+key = rsa.newkeys(1024)  # ratchet: accept test vectors, never deployed
+```
+
+Accepted findings do not fail a gate. They stay in the CBOM, and the reason is printed in
+the report and in the pull request summary, where a reviewer will see it.
+
+## Remediation
+
+`--fix` prints a patch that puts a hybrid ML-KEM group ahead of the classical ones in
+configuration that already lists its groups: nginx, Apache, HAProxy, OpenSSL and OpenSSH
+files, and Go's `CurvePreferences`. Nothing is removed, so a peer without ML-KEM still
+negotiates what it negotiates today.
+
+```
+python3 ratchet.py . --fix                                   # preview
+python3 ratchet.py . --fix --write --test 'make test'        # apply, undo if tests fail
+```
+
+Check the version each patch says it needs. OpenSSH before 9.9 and OpenSSL before 3.5 do
+not know the new names, and the service will refuse to start. Go files are only patched
+when `go.mod` declares 1.24 or newer.
+
+The nginx and OpenSSH patches have been run against nginx 1.31 with OpenSSL 3.6 and
+OpenSSH 10.6. A current client moved to the hybrid group, and a client limited to the
+classical ones still connected. The others have not been tested against a live service.
+
+That is as far as mechanical changes safely go. Replacing a signature algorithm or a direct
+RSA call changes wire formats, stored data and the other end of the connection. Ratchet
+points at those and names the replacement.
+
+## Triage
+
+Static analysis cannot name an algorithm that arrives in a variable. Those are listed as
+unresolved. `--triage` asks Claude what the surrounding code suggests:
+
+```
+pip install anthropic
+ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
+python3 ratchet.py . --triage
+```
+
+This is the only feature that uses the network. It sends up to 25 lines of source around
+each unresolved finding to the Claude API, and never key or configuration files. If your
+source cannot leave the building, do not use it. It uses `claude-opus-5-6`, which requires
+30-day data retention, so it does not work for organizations with zero data retention.
+
+Answers are attached as notes. They do not change what a finding is and no gate reads them.
+
 ## How it works
 
-Python goes through the standard library `ast` module. It tracks import aliases, so
-`from cryptography.hazmat.primitives.asymmetric import ec` followed by
-`ec.generate_private_key(...)` resolves to ECDSA rather than being missed. It reads
-key sizes out of keyword arguments, so `rsa.generate_private_key(key_size=2048)`
-records the parameter set rather than just the algorithm family.
+Python goes through the standard library `ast` module. Names are resolved through imports
+and aliases, so `from cryptography.hazmat.primitives.asymmetric import ec` followed by
+`ec.generate_private_key(...)` is found, and an unrelated object with an `md5()` method is
+not. Key sizes and curves are read from arguments and from constants in the same file.
 
-Go is pattern matched on import paths and call sites. There is no Go AST here yet.
+The other languages have no parser here. A small lexer separates code from comments and
+strings, imports decide which rules apply, and argument lists are split properly, so calls
+can span lines.
 
-Every finding is classified three ways. Quantum broken means Shor's algorithm defeats
-it outright and it has to be migrated. Already broken means it is weak today and
-quantum has nothing to do with it, which is usually the more urgent finding. Reduced
-means Grover halves the effective security margin, which at AES-256 and SHA-256 is
-acceptable and is recorded rather than flagged.
+An import on its own is reported only when no use of it turned up in the same file. It goes
+in the inventory but does not trip a gate, because a type annotation is not a key exchange.
+
+Every finding is classified. Quantum broken means Shor's algorithm defeats it outright and
+it has to be migrated. Already broken means it is weak today and quantum has nothing to do
+with it, which is usually the more urgent finding. Reduced means Grover halves the
+effective security margin, which at AES-256 and SHA-256 is acceptable and is recorded
+rather than flagged. HMAC is its own entry, because SHA-1 collisions do not break
+HMAC-SHA-1. Unresolved means there is cryptography here and Ratchet cannot say which.
 
 ## Output
 
-CycloneDX 1.6, `cryptographic-asset` components with `cryptoProperties`, OIDs, and
-`nistQuantumSecurityLevel` set to 0 for anything Shor breaks. Occurrences carry file
-and line references. Ratchet-specific rationale and recommended replacement are
-attached as properties so the file stays valid against the spec.
+CycloneDX 1.6, checked against the official schema in CI. Algorithms and certificates are
+`cryptographic-asset` components, and certificates refer to their algorithms.
+`nistQuantumSecurityLevel` is 0 for anything Shor breaks or that is already broken, the NIST
+category where the parameter set has one, and absent otherwise. Every occurrence carries a
+file and line. Rationale, primary source and recommended replacement are attached as
+properties, and files that could not be scanned are listed in the metadata.
+
+Key material is never copied into the output.
 
 ## Limitations, stated plainly
 
 Because they will come up in the first conversation with anyone technical.
 
-Dynamically constructed cryptography is missed. If the algorithm name arrives as a
-variable or from configuration, static analysis will not see it. This is the false
-negative case and it is the reason the roadmap has a language model triage step.
+Dynamically constructed cryptography is reported as unresolved when the call is one Ratchet
+knows, such as `MessageDigest.getInstance(name)`. When the call is a wrapper it does not
+know, it is missed.
 
-Hand-rolled cryptography is missed. paramiko implements Diffie-Hellman with raw
-modular exponentiation rather than calling a library, and Ratchet does not flag it.
-Anything not routed through a recognized library or import is invisible.
+Hand-rolled cryptography is only caught by its modular exponentiation: three-argument `pow`
+in Python, and the usual big-integer call in the other languages, JavaScript and Swift
+excepted. It is listed as unresolved, and it can be something harmless. Hand-rolled elliptic
+curves, ciphers and hashes are invisible.
 
-Only Python and Go. Java, C, C#, JavaScript, Rust and Terraform are not covered.
+An EC key by itself does not say whether it signs or agrees. Ratchet guesses from the rest
+of the file and falls back to ECDSA. Both are quantum broken, but the replacements differ.
+The same goes for EC keys and certificates on disk.
 
-Source code only. Certificates, TLS configuration, hardware security modules, and
-anything on the network are out of scope. A complete cryptographic inventory needs
-all of those, which is why the incumbent tools use network probes.
+Only Python is really parsed. In C, macros are not expanded, and code disabled by `#if` is
+reported like any other. In Rust, a call that needs type inference to understand is missed.
+Code inside JavaScript template literals is not read. In Terraform and CloudFormation,
+variables and provider defaults are not resolved, so a key with no written algorithm is not
+reported.
 
-RSA and RSA-2048 are reported as separate components when key size is known for some
-call sites and not others. Correct per the spec, since they are different parameter
-sets, and noisy in the report.
+PHP's `openssl_sign` takes any kind of key, so it is listed as unresolved.
 
-No remediation yet. The scanner finds things. Opening a pull request that migrates
-to ML-KEM or ML-DSA without silently breaking production is the actual hard problem
-and the actual product.
+Names are resolved within one file. A constant imported from another file is unresolved, and
+a key size set elsewhere is not found.
 
-## Roadmap
+Algorithms outside the registry are not reported, among them Salsa20, Whirlpool, IDEA, CAST5
+and the SM and GOST families. In configuration, keyword groups such as `HIGH`, and software defaults
+that are never written down, are not expanded.
 
-1. Java and JavaScript detection, since that is where most enterprise code is
-2. Certificate and TLS configuration scanning
-3. Language model triage to cut false positives on wrapped and dynamic calls
-4. GitHub App that posts the CBOM diff as a check on every pull request
-5. Remediation pull requests, hybrid mode first, behind a test suite gate
+`vendor`, `node_modules`, `testdata`, `build`, `dist`, virtual environments and hidden
+directories are skipped, along with symbolic links. Vendored code is still code you ship,
+so scan it separately if it matters to you.
+
+Encrypted keys and PKCS #12 keystores are listed but not opened. JKS keystores give up their
+certificates without a password, and secret keys inside them stay unread. Hardware security
+modules, cloud key services and anything on the network are out of scope. A complete
+cryptographic inventory needs all of those, which is why the incumbent tools use network
+probes.
+
+RSA and RSA-2048 are reported as separate components when key size is known for some call
+sites and not others. Correct per the spec, since they are different parameter sets, and
+noisy in the report.
+
+## Development
+
+```
+python3 -m unittest discover -s tests -t .
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) before touching the registry.
 
 ## License
 
-Pick one before publishing. Apache 2.0 is the conventional choice for security
-tooling that wants enterprise adoption.
+Apache 2.0. See [LICENSE](LICENSE).

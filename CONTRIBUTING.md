@@ -19,9 +19,10 @@ Any pull request touching the registry must state, for each entry it adds or cha
 The three buckets are not interchangeable and a PR that blurs them will be rejected:
 
 **Quantum broken.** Shor's algorithm defeats it outright. RSA, ECDSA, ECDH, Ed25519,
-X25519, finite-field Diffie-Hellman, DSA.
+X25519, finite-field Diffie-Hellman, DSA, ElGamal.
 
-**Already broken.** Weak today, independent of quantum. MD5, SHA-1, DES, 3DES, RC4.
+**Already broken.** Weak today, independent of quantum. MD2, MD4, MD5, SHA-1, DES,
+3DES, RC2, RC4, Blowfish.
 These are usually the more urgent finding, and conflating them with the first bucket
 is the most common mistake people make in this space.
 
@@ -37,10 +38,23 @@ Being unsure is useful information and I would rather discuss it than review a g
 Every detection change needs a fixture in `tests/fixtures` that would have caught the
 bug, committed in the same PR. A rule without a fixture will be asked for one.
 
+Fixtures are ordinary source files. A trailing comment says what a line must produce:
+
+```python
+hashlib.new("SHA-1")  # expect: SHA-1
+record.md5()
+```
+
+The comparison is exact, so a line with no marker that produces a finding is a failure too.
+Add the near miss next to the hit. A new pattern must also stay fast on hostile input,
+because Ratchet runs on other people's pull requests. Never commit a private key, even a throwaway one. The
+tests generate those with `openssl`.
+
 Precision matters more than recall for anything that gates CI or generates a pull
 request. Recall matters more for the inventory. These are separate code paths with
 separate thresholds, and a change that improves one at the cost of the other should
-say so explicitly.
+say so explicitly. In the code that line is `Finding.gates`: imports, unresolved
+findings, accepted findings and model suggestions go in the inventory and never fail a build.
 
 ## Known limitations
 
