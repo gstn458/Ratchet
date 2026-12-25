@@ -53,7 +53,7 @@ class Cbom(unittest.TestCase):
         self.assertEqual(len(refs), len(set(refs)))
         certs = [c["cryptoProperties"]["certificateProperties"] for c in self.bom["components"]
                  if c["cryptoProperties"]["assetType"] == "certificate"]
-        self.assertEqual(len(certs), 4)
+        self.assertEqual(len(certs), 6)
         for props in certs:
             self.assertIn(props["signatureAlgorithmRef"], refs)
             self.assertIn(props["subjectPublicKeyRef"], refs)
@@ -106,6 +106,43 @@ class CommandLine(TempRepo):
         self.write("a.py", "import rsa\nrsa.newkeys(2048)\n")
         _, out, _ = run(self.root, "--json", "--cbom", os.path.join(self.root, "x.json"))
         self.assertEqual(json.loads(out)["bomFormat"], "CycloneDX")
+
+    def test_accepted_findings_stay_in_the_inventory_and_do_not_gate(self):
+        self.write("a.py", "import rsa\nrsa.newkeys(2048)  # ratchet: accept test vectors only\n")
+        self.write("b.go", 'import "crypto/rsa"\n\n// ratchet: accept legacy peer, ticket 12\n'
+                           "var k, _ = rsa.GenerateKey(r, 2048)\n")
+        cbom, summary = os.path.join(self.root, "c.json"), os.path.join(self.root, "s.md")
+        code, out, _ = run(self.root, "--fail-on-vulnerable", "--cbom", cbom, "--markdown", summary)
+        self.assertEqual(code, 0)
+        self.assertRegex(out, r"RSA-2048\s+a\.py:2\s+test vectors only")
+        self.assertIn("legacy peer, ticket 12", self.read("s.md"))
+        self.assertIn("2 accepted", out)
+        bom = json.loads(self.read("c.json"))
+        rsa = next(c for c in bom["components"] if c["name"] == "RSA-2048")
+        self.assertEqual(len(rsa["evidence"]["occurrences"]), 2)
+        self.assertEqual(sum(p["name"] == "ratchet:accepted" for p in rsa["properties"]), 2)
+        self.assertEqual(ratchet.cbom_counts(bom), {})
+
+    def test_acceptance_needs_a_reason_and_covers_one_line(self):
+        for text in ("rsa.newkeys(2048)  # ratchet: accept\n",
+                     "rsa.newkeys(1024)  # ratchet: accept old\nrsa.newkeys(2048)\n",
+                     "s = 'ratchet: accept x'; rsa.newkeys(2048)\n"):
+            self.write("a.py", "import rsa\n" + text)
+            self.assertEqual(run(self.root, "--fail-on-vulnerable")[0], 1, text)
+
+    def test_sarif(self):
+        self.write("dir with space/a.py", "import rsa\nimport hashlib\nrsa.newkeys(2048)\nhashlib.sha256()\n"
+                                          "hashlib.md5()  # ratchet: accept cache key\npow(a, b, c)\n")
+        run(self.root, "--sarif", os.path.join(self.root, "o.sarif"))
+        sarif = json.loads(self.read("o.sarif"))["runs"][0]
+        got = {r["ruleId"]: r for r in sarif["results"]}
+        self.assertEqual(set(got), {"RSA", "MD5", "UNRESOLVED"})
+        self.assertEqual({r["id"] for r in sarif["tool"]["driver"]["rules"]}, set(got))
+        where = got["RSA"]["locations"][0]["physicalLocation"]
+        self.assertTrue(where["artifactLocation"]["uri"].endswith("dir%20with%20space/a.py"))
+        self.assertEqual(where["region"]["startLine"], 3)
+        self.assertEqual(got["MD5"]["suppressions"][0]["justification"], "cache key")
+        self.assertNotIn("suppressions", got["RSA"])
 
     def test_usage_errors(self):
         bad = self.write("bad.json", "[]")

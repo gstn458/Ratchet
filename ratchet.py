@@ -2,9 +2,9 @@
 """
 Ratchet - find quantum-breakable cryptography in a codebase.
 
-Walks a repository, finds cryptographic primitives in Python, Go, Java, Kotlin,
-JavaScript and TypeScript source, in keys and certificates, and in TLS and SSH
-configuration. Flags what a quantum computer breaks and emits a CycloneDX 1.6 CBOM.
+Walks a repository, finds cryptographic primitives in source code, in keys and
+certificates, in TLS and SSH configuration and in infrastructure definitions. Flags
+what a quantum computer breaks and emits a CycloneDX 1.6 CBOM.
 
 Stdlib only. No dependencies. Run it anywhere.
 
@@ -22,6 +22,7 @@ import argparse
 import ast
 import base64
 import binascii
+import bisect
 import difflib
 import fnmatch
 import json
@@ -33,8 +34,9 @@ import uuid
 import warnings
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+from urllib.parse import quote
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 # ---------------------------------------------------------------------------
 # Algorithm registry
@@ -46,6 +48,8 @@ VERSION = "0.2.0"
 #          "unknown" -> Ratchet saw cryptography but could not name it.
 #          "n/a"     -> a protocol version, not an algorithm.
 # classical: "broken" -> already broken today, independent of quantum.
+# oid: only where one identifier names exactly this entry. ECDSA, AES and the like have
+#      identifiers per digest, mode or parameter set, so theirs is in PARAM_OIDS or absent.
 # source: primary source for the claim. See CONTRIBUTING.md before editing.
 # ---------------------------------------------------------------------------
 
@@ -58,17 +62,16 @@ ALGORITHMS = {
         "functions": ["keygen", "encrypt", "decrypt", "sign", "verify"],
         "replacement": "ML-KEM-768 for key establishment, ML-DSA-65 for signatures",
         "why": "Shor's algorithm factors the modulus in polynomial time.",
-        "source": "FIPS 186-5; RFC 8017; NIST IR 8547 (ipd) table 2 and 4",
+        "source": "FIPS 186-5; RFC 8017; NIST IR 8547",
     },
     "ECDSA": {
         "primitive": "signature",
         "quantum": "broken",
         "classical": "ok",
-        "oid": "1.2.840.10045.4",
         "functions": ["keygen", "sign", "verify"],
         "replacement": "ML-DSA-65 (FIPS 204), or SLH-DSA if you need hash-based",
         "why": "Shor's algorithm solves the discrete log on the curve.",
-        "source": "FIPS 186-5; NIST IR 8547 (ipd) table 2",
+        "source": "FIPS 186-5; NIST IR 8547",
     },
     "ECDH": {
         "primitive": "key-agree",
@@ -78,7 +81,7 @@ ALGORITHMS = {
         "functions": ["keygen", "keyderive"],
         "replacement": "ML-KEM-768, ideally hybrid X25519+ML-KEM during transition",
         "why": "Shor's algorithm solves the discrete log on the curve.",
-        "source": "NIST SP 800-56A Rev. 3; NIST IR 8547 (ipd) table 4",
+        "source": "NIST SP 800-56A Rev. 3; NIST IR 8547",
     },
     "Ed25519": {
         "primitive": "signature",
@@ -88,7 +91,7 @@ ALGORITHMS = {
         "functions": ["keygen", "sign", "verify"],
         "replacement": "ML-DSA-65 (FIPS 204)",
         "why": "Edwards-curve discrete log falls to Shor's algorithm.",
-        "source": "FIPS 186-5; RFC 8032; NIST IR 8547 (ipd) table 2",
+        "source": "FIPS 186-5; RFC 8032; NIST IR 8547",
     },
     "X25519": {
         "primitive": "key-agree",
@@ -98,7 +101,7 @@ ALGORITHMS = {
         "functions": ["keygen", "keyderive"],
         "replacement": "hybrid X25519+ML-KEM-768, then ML-KEM alone",
         "why": "Curve25519 discrete log falls to Shor's algorithm.",
-        "source": "RFC 7748",
+        "source": "RFC 7748; NIST IR 8547",
     },
     "DH": {
         "primitive": "key-agree",
@@ -108,7 +111,7 @@ ALGORITHMS = {
         "functions": ["keygen", "keyderive"],
         "replacement": "ML-KEM-768 (FIPS 203)",
         "why": "Shor's algorithm solves the finite-field discrete log.",
-        "source": "NIST SP 800-56A Rev. 3; NIST IR 8547 (ipd) table 4",
+        "source": "NIST SP 800-56A Rev. 3; NIST IR 8547",
     },
     "DSA": {
         "primitive": "signature",
@@ -144,7 +147,6 @@ ALGORITHMS = {
         "primitive": "block-cipher",
         "quantum": "reduced",
         "classical": "broken",
-        "oid": "1.3.14.3.2.7",
         "functions": ["encrypt", "decrypt"],
         "replacement": "AES-256-GCM",
         "why": "56-bit key. Brute-forced on commodity hardware.",
@@ -154,11 +156,10 @@ ALGORITHMS = {
         "primitive": "block-cipher",
         "quantum": "reduced",
         "classical": "broken",
-        "oid": "1.2.840.113549.3.7",
         "functions": ["encrypt", "decrypt"],
         "replacement": "AES-256-GCM",
         "why": "Sweet32 birthday attacks. Deprecated by NIST after 2023.",
-        "source": "NIST SP 800-131A Rev. 2; SP 800-67 Rev. 2 (withdrawn)",
+        "source": "NIST SP 800-131A Rev. 2; SP 800-67 Rev. 2 (withdrawn 1 January 2024)",
     },
     "RC4": {
         "primitive": "stream-cipher",
@@ -174,11 +175,10 @@ ALGORITHMS = {
         "primitive": "block-cipher",
         "quantum": "reduced",
         "classical": "ok",
-        "oid": "2.16.840.1.101.3.4.1",
         "functions": ["encrypt", "decrypt"],
         "replacement": "AES-256 if currently AES-128",
         "why": "Grover halves effective key length. AES-256 stays at 128-bit margin.",
-        "source": "FIPS 197; NIST PQC evaluation criteria section 4.A.5",
+        "source": "FIPS 197; NIST PQC call for proposals, security strength categories",
     },
     "SHA-256": {
         "primitive": "hash",
@@ -188,13 +188,12 @@ ALGORITHMS = {
         "functions": ["digest"],
         "replacement": "no action needed",
         "why": "Grover gives a quadratic speedup only. Still acceptable.",
-        "source": "FIPS 180-4; NIST PQC evaluation criteria section 4.A.5",
+        "source": "FIPS 180-4; NIST PQC call for proposals, security strength categories",
     },
     "ML-KEM": {
         "primitive": "kem",
         "quantum": "safe",
         "classical": "ok",
-        "oid": "2.16.840.1.101.3.4.4",
         "functions": ["keygen", "encapsulate", "decapsulate"],
         "replacement": "none",
         "why": "FIPS 203. Module-lattice KEM.",
@@ -204,7 +203,6 @@ ALGORITHMS = {
         "primitive": "signature",
         "quantum": "safe",
         "classical": "ok",
-        "oid": "2.16.840.1.101.3.4.3",
         "functions": ["keygen", "sign", "verify"],
         "replacement": "none",
         "why": "FIPS 204. Module-lattice signature.",
@@ -234,7 +232,6 @@ ALGORITHMS = {
         "primitive": "signature",
         "quantum": "safe",
         "classical": "ok",
-        "oid": "2.16.840.1.101.3.4.3",
         "functions": ["keygen", "sign", "verify"],
         "replacement": "none",
         "why": "FIPS 205. Stateless hash-based signature.",
@@ -258,7 +255,7 @@ ALGORITHMS = {
         "functions": ["digest"],
         "replacement": "no action needed",
         "why": "Grover gives a quadratic speedup only. Still acceptable.",
-        "source": "FIPS 180-4; NIST PQC evaluation criteria section 4.A.5",
+        "source": "FIPS 180-4; NIST PQC call for proposals, security strength categories",
     },
     "SHA-512": {
         "primitive": "hash",
@@ -274,7 +271,6 @@ ALGORITHMS = {
         "primitive": "hash",
         "quantum": "reduced",
         "classical": "ok",
-        "oid": "2.16.840.1.101.3.4.2",
         "functions": ["digest"],
         "replacement": "no action needed",
         "why": "Grover gives a quadratic speedup only. Still acceptable.",
@@ -284,7 +280,6 @@ ALGORITHMS = {
         "primitive": "mac",
         "quantum": "reduced",
         "classical": "ok",
-        "oid": "1.2.840.113549.2",
         "functions": ["tag"],
         "replacement": "HMAC-SHA-256 if currently on SHA-1 or MD5, otherwise no action",
         "why": "Hash collisions do not break HMAC, and Grover only halves the key margin.",
@@ -294,11 +289,85 @@ ALGORITHMS = {
         "primitive": "stream-cipher",
         "quantum": "reduced",
         "classical": "ok",
-        "oid": "1.2.840.113549.1.9.16.3.18",
         "functions": ["encrypt", "decrypt"],
         "replacement": "no action needed",
         "why": "256-bit key. Grover leaves a 128-bit margin.",
-        "source": "RFC 8439; RFC 8103 (OID)",
+        "source": "RFC 8439",
+    },
+    "ElGamal": {
+        "primitive": "pke",
+        "quantum": "broken",
+        "classical": "ok",
+        "functions": ["keygen", "encrypt", "decrypt"],
+        "replacement": "ML-KEM-768 (FIPS 203)",
+        "why": "Shor's algorithm solves the finite-field discrete log.",
+        "source": "Shor, SIAM J. Comput. 26(5), 1997",
+    },
+    "MD2": {
+        "primitive": "hash",
+        "quantum": "reduced",
+        "classical": "broken",
+        "oid": "1.2.840.113549.2.2",
+        "functions": ["digest"],
+        "replacement": "SHA-256 or SHA-3",
+        "why": "Moved to historic status. Collision and preimage attacks are published.",
+        "source": "RFC 6149",
+    },
+    "MD4": {
+        "primitive": "hash",
+        "quantum": "reduced",
+        "classical": "broken",
+        "oid": "1.2.840.113549.2.4",
+        "functions": ["digest"],
+        "replacement": "SHA-256 or SHA-3",
+        "why": "Moved to historic status. Collisions take seconds.",
+        "source": "RFC 6150",
+    },
+    "Blowfish": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "broken",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "AES-256-GCM",
+        "why": "64-bit blocks. Sweet32 birthday attacks, the same as 3DES.",
+        "source": "Bhargavan and Leurent, ACM CCS 2016 (Sweet32)",
+    },
+    "RC2": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "broken",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "AES-256-GCM",
+        "why": "64-bit blocks, so Sweet32 birthday attacks apply. Often used with 40-bit keys.",
+        "source": "RFC 2268; Bhargavan and Leurent, ACM CCS 2016 (Sweet32)",
+    },
+    "RIPEMD-160": {
+        "primitive": "hash",
+        "quantum": "reduced",
+        "classical": "ok",
+        "oid": "1.3.36.3.2.1",
+        "functions": ["digest"],
+        "replacement": "SHA-256 for new designs",
+        "why": "Grover gives a quadratic speedup only. 80-bit collision resistance is short for new use.",
+        "source": "ISO/IEC 10118-3",
+    },
+    "BLAKE2": {
+        "primitive": "hash",
+        "quantum": "reduced",
+        "classical": "ok",
+        "functions": ["digest"],
+        "replacement": "no action needed",
+        "why": "Grover gives a quadratic speedup only. Still acceptable. Not a NIST algorithm.",
+        "source": "RFC 7693",
+    },
+    "Camellia": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "ok",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "256-bit keys if currently on 128-bit",
+        "why": "Grover halves effective key length. Not a NIST algorithm.",
+        "source": "RFC 3713",
     },
     "SSLv2": {
         "primitive": "other",
@@ -361,6 +430,18 @@ PARAM_OIDS = {
     "ML-DSA-44": "2.16.840.1.101.3.4.3.17",
     "ML-DSA-65": "2.16.840.1.101.3.4.3.18",
     "ML-DSA-87": "2.16.840.1.101.3.4.3.19",
+    "SLH-DSA-SHA2-128s": "2.16.840.1.101.3.4.3.20",
+    "SLH-DSA-SHA2-128f": "2.16.840.1.101.3.4.3.21",
+    "SLH-DSA-SHA2-192s": "2.16.840.1.101.3.4.3.22",
+    "SLH-DSA-SHA2-192f": "2.16.840.1.101.3.4.3.23",
+    "SLH-DSA-SHA2-256s": "2.16.840.1.101.3.4.3.24",
+    "SLH-DSA-SHA2-256f": "2.16.840.1.101.3.4.3.25",
+    "SLH-DSA-SHAKE-128s": "2.16.840.1.101.3.4.3.26",
+    "SLH-DSA-SHAKE-128f": "2.16.840.1.101.3.4.3.27",
+    "SLH-DSA-SHAKE-192s": "2.16.840.1.101.3.4.3.28",
+    "SLH-DSA-SHAKE-192f": "2.16.840.1.101.3.4.3.29",
+    "SLH-DSA-SHAKE-256s": "2.16.840.1.101.3.4.3.30",
+    "SLH-DSA-SHAKE-256f": "2.16.840.1.101.3.4.3.31",
     "SHA-3-224": "2.16.840.1.101.3.4.2.7",
     "SHA-3-256": "2.16.840.1.101.3.4.2.8",
     "SHA-3-384": "2.16.840.1.101.3.4.2.9",
@@ -372,13 +453,15 @@ PARAM_OIDS = {
 }
 
 # NIST security strength categories. 1, 3 and 5 are defined by AES key search, 2 and 4
-# by SHA-256 and SHA-384 collision search. FIPS 203 and 204 assign their parameter
+# by SHA-256 and SHA-384 collision search. FIPS 203, 204 and 205 assign their parameter
 # sets directly. Anything not listed is left out of the CBOM rather than guessed.
 NIST_CATEGORY = {
     "AES-128": 1, "AES-192": 3, "AES-256": 5,
     "SHA-256": 2, "SHA-384": 4, "SHA-3-256": 2, "SHA-3-384": 4,
     "ML-KEM-512": 1, "ML-KEM-768": 3, "ML-KEM-1024": 5,
     "ML-DSA-44": 2, "ML-DSA-65": 3, "ML-DSA-87": 5,
+    **{f"SLH-DSA-{h}-{b}{v}": c for h in ("SHA2", "SHAKE") for b, c in ((128, 1), (192, 3), (256, 5))
+       for v in "sf"},
 }
 
 SKIP_DIRS = {
@@ -394,7 +477,8 @@ class Finding:
 
     kind: call, reference, name, config, key, certificate, import, unresolved.
     Everything goes in the inventory. Gates ignore import and unresolved, because an
-    import alone does not prove the algorithm runs.
+    import alone does not prove the algorithm runs. They also ignore what a person has
+    accepted, which stays in the inventory with the reason.
     """
 
     def __init__(self, algorithm, path, line, snippet, params=None, kind="call", note=None):
@@ -406,6 +490,7 @@ class Finding:
         self.kind = kind
         self.note = note
         self.triage = None
+        self.accepted = None    # the reason given in a "ratchet: accept" comment
 
     @property
     def label(self):
@@ -417,7 +502,8 @@ class Finding:
 
     @property
     def gates(self):
-        return self.spec["quantum"] == "broken" and self.kind not in ("import", "unresolved")
+        return self.spec["quantum"] == "broken" and self.kind not in ("import", "unresolved") \
+            and not self.accepted
 
 
 class Certificate:
@@ -491,7 +577,10 @@ def ec_role(text):
 def hash_alg(s):
     key = re.sub(r"[-_ ]", "", s).lower()
     plain = {"md5": "MD5", "sha1": "SHA-1", "sha": "SHA-1", "sha224": "SHA-224",
-             "sha256": "SHA-256", "sha384": "SHA-384", "sha512": "SHA-512"}
+             "sha256": "SHA-256", "sha384": "SHA-384", "sha512": "SHA-512",
+             "sha2224": "SHA-224", "sha2256": "SHA-256", "sha2384": "SHA-384", "sha2512": "SHA-512",
+             "md2": "MD2", "md4": "MD4", "ripemd160": "RIPEMD-160", "rmd160": "RIPEMD-160",
+             "blake2b": "BLAKE2", "blake2s": "BLAKE2", "blake2b512": "BLAKE2", "blake2s256": "BLAKE2"}
     if key in plain:
         return [(plain[key], None)]
     m = re.fullmatch(r"sha3(224|256|384|512)", key)
@@ -517,9 +606,14 @@ def cipher_alg(s):
         return [("DES", None)]
     if re.match(r"(rc4|arcfour|arc4)", low):
         return [("RC4", None)]
-    if low.startswith("chacha20"):
+    if low.startswith(("chacha20", "xchacha20")):
         return [("ChaCha20", None)]
-    return []
+    if re.match(r"(blowfish|bf-|bf$)", low):
+        return [("Blowfish", None)]
+    if re.match(r"rc2(?![0-9a-z])", low):
+        return [("RC2", None)]
+    m = re.match(r"camellia[-_]?(128|192|256)?", low)
+    return [("Camellia", m.group(1))] if m else []
 
 
 def pq_alg(s):
@@ -547,10 +641,39 @@ for _n in ("256", "384", "512"):
     JOSE["HS" + _n] = [("HMAC", "SHA-" + _n)]
 
 
+def cloud_alg(s):
+    """Key specs of AWS KMS and ACM, Google Cloud KMS and Azure Key Vault."""
+    name = s.upper().replace("-", "_")
+    m = re.match(r"(?:RSA(?:_HSM)?|RSA_(?:SIGN|DECRYPT)\w*?|RSASSA\w*)_(\d{4})(?!\d)", name)
+    if m:
+        return [("RSA", m.group(1))]
+    m = re.match(r"(?:ECC_NIST|ECC_SECG|EC_SIGN|EC|HMAC_EC)_(P256K1|SECP256K1|P\d{3}|PRIME256V1|SECP\d{3}R1)", name)
+    if m:
+        return [("ECDSA", "secp256k1" if "256K1" in m.group(1) else curve_name(m.group(1)))]
+    m = re.match(r"(?:PQ_SIGN_)?ML_(DSA|KEM)_(\d+)$", name)
+    if m:
+        return [(f"ML-{m.group(1)}", m.group(2))]
+    m = re.match(r"PQ_SIGN_SLH_DSA_(SHA2|SHAKE)_(\d+)([SF])", name)
+    if m:
+        return [("SLH-DSA", f"{m.group(1)}-{m.group(2)}{m.group(3).lower()}")]
+    if re.match(r"RSASSA_|RSAES_|SHA\d+WITHRSA", name) or name in ("RSA", "RSA_HSM"):
+        return [("RSA", None)]
+    if re.match(r"ECDSA_SHA_|SHA\d+WITHECDSA", name) or name in ("EC", "EC_HSM", "ECDSA"):
+        return [("ECDSA", None)]
+    return [("Ed25519", None)] if name in ("ED25519", "EC_SIGN_ED25519", "ECC_NIST_EDWARDS25519") else []
+
+
+CLOUD_LITERAL = re.compile(r"RSA_[234]\d{3}|ECC_(?:NIST_P\d{3}|SECG_P256K1)|ML_DSA_\d\d"
+                           r"|(?:RSASSA_(?:PSS|PKCS1_V1_5)|RSAES_OAEP|ECDSA)_SHA_\d+(?:_\d+)?"
+                           r"|(?:RSA|EC|PQ)_(?:SIGN|DECRYPT)_\w+")
+
+
 def literal_alg(s):
     """Strings that name an algorithm wherever they appear, with no call to anchor them."""
     if s in JOSE:
         return JOSE[s]
+    if CLOUD_LITERAL.fullmatch(s):
+        return cloud_alg(s)
     if s.startswith("TLS_"):
         return suite_alg(s)
     return pq_alg(s) if "-" in s else []
@@ -583,6 +706,8 @@ def suite_alg(s):
         cipher = [("RC4", None)]
     elif "CHACHA20" in tokens:
         cipher = [("ChaCha20", None)]
+    elif "CAMELLIA" in name:
+        cipher = cipher_alg(name[name.index("CAMELLIA"):])
     # OpenSSL leaves the key exchange out of the name when it is static RSA: AES256-SHA.
     if cipher and not out and "-" in s and not re.search(r"^TLS_|PSK|SRP|^AECDH|NULL", name):
         out.append(("RSA", None))
@@ -609,7 +734,7 @@ def jca_alg(service, s):
         return ([(key, None)] + hash_alg(digest)) if key else []
     base = low.split("/")[0]
     table = {"rsa": "RSA", "rsassa-pss": "RSA", "ec": "EC", "ecdsa": "ECDSA", "dsa": "DSA",
-             "dh": "DH", "diffiehellman": "DH", "ecdh": "ECDH", "ecdhc": "ECDH", "ecies": "ECDH",
+             "dh": "DH", "diffiehellman": "DH", "elgamal": "ElGamal", "ecdh": "ECDH", "ecdhc": "ECDH", "ecies": "ECDH",
              "x25519": "X25519", "xdh": "X25519", "x448": "X448",
              "ed25519": "Ed25519", "eddsa": "Ed25519", "ed448": "Ed448"}
     if base in table:
@@ -695,6 +820,9 @@ PY_MODULES = {
     _PYCA + "ciphers.algorithms.TripleDES": "3DES",
     _PYCA + "ciphers.algorithms.ARC4": "RC4",
     _PYCA + "ciphers.algorithms.ChaCha20": "ChaCha20",
+    _PYCA + "ciphers.algorithms.Blowfish": "Blowfish",
+    _PYCA + "ciphers.algorithms.RC2": "RC2",
+    _PYCA + "ciphers.algorithms.Camellia": "Camellia",
     _PYCA + "ciphers.aead.AESGCM": "AES",
     _PYCA + "ciphers.aead.AESGCMSIV": "AES",
     _PYCA + "ciphers.aead.AESCCM": "AES",
@@ -704,6 +832,8 @@ PY_MODULES = {
     "Crypto.PublicKey.RSA": "RSA",
     "Crypto.PublicKey.DSA": "DSA",
     "Crypto.PublicKey.ECC": "EC",
+    "Crypto.PublicKey.ElGamal": "ElGamal",
+    "Crypto.Protocol.DH": "ECDH",
     "Crypto.Cipher.PKCS1_OAEP": "RSA",
     "Crypto.Cipher.PKCS1_v1_5": "RSA",
     "Crypto.Signature.pkcs1_15": "RSA",
@@ -715,9 +845,16 @@ PY_MODULES = {
     "Crypto.Cipher.DES3": "3DES",
     "Crypto.Cipher.ARC4": "RC4",
     "Crypto.Cipher.AES": "AES",
+    "Crypto.Cipher.Blowfish": "Blowfish",
+    "Crypto.Cipher.ARC2": "RC2",
     "Crypto.Cipher.ChaCha20": "ChaCha20",
     "Crypto.Cipher.ChaCha20_Poly1305": "ChaCha20",
     "Crypto.Hash.MD5": "MD5",
+    "Crypto.Hash.MD2": "MD2",
+    "Crypto.Hash.MD4": "MD4",
+    "Crypto.Hash.RIPEMD160": "RIPEMD-160",
+    "Crypto.Hash.BLAKE2b": "BLAKE2",
+    "Crypto.Hash.BLAKE2s": "BLAKE2",
     "Crypto.Hash.SHA1": "SHA-1",
     "Crypto.Hash.SHA": "SHA-1",
     "Crypto.Hash.SHA224": "SHA-224",
@@ -1010,7 +1147,7 @@ def scan_python(path, source):
 
 
 # ---------------------------------------------------------------------------
-# Lexing for Go, Java, Kotlin, JavaScript and TypeScript
+# Lexing for everything but Python
 #
 # There is no parser for these. There is enough of a lexer to know what is a comment
 # and what is a string, which is where naive pattern matching goes wrong.
@@ -1023,6 +1160,14 @@ LEXERS = {
     "go": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>`[^`]*`|{_QUOTED})"),
     "java": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"\"\"|{_QUOTED})"),
     "js": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>`(?:\\.|[^`\\])*`|{_QUOTED}|{_JS_REGEX})"),
+    "c": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"\"\"|{_QUOTED})"),
+    "cs": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"\"\"|(?<=@)\"(?:\"\"|[^\"])*\"|{_QUOTED})"),
+    # A lone quote in Rust starts a lifetime, so a character literal has to close at once.
+    "rust": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>(?<=r)\"[^\"]*\"|(?<=#)\"[\s\S]*?\"(?=#)|\"(?:\\[\s\S]|[^\"\\])*\""
+                       r"|'(?:\\(?:u\{[^}]*\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])')"),
+    "ruby": re.compile(rf"(?P<c>#[^\n]*|^=begin\b[\s\S]*?^=end\b)|(?P<s>{_QUOTED})", re.M),
+    "php": re.compile(rf"(?P<c>{_COMMENT}|#(?!\[)[^\n]*)|(?P<s>\"(?:\\[\s\S]|[^\"\\])*\"|'(?:\\[\s\S]|[^'\\])*')"),
+    "hcl": re.compile(rf"(?P<c>{_COMMENT}|#[^\n]*)|(?P<s>\"(?:\\.|[^\"\\\n])*\")"),
 }
 
 
@@ -1052,9 +1197,11 @@ class Source:
         self.bare = LEXERS[language].sub(bare, text)
         self.strings = [(m.start("s"), m.group("s")[1:-1])
                         for m in LEXERS[language].finditer(text) if m.group("s")]
+        self.newlines = [m.start() for m in re.finditer(r"\n", text)]
         self.constants = {}
         dropped = set()
-        for m in re.finditer(r"\b(?:const|val|final\s+[\w.]+)\s+(\w+)\s*(?::\s*\w+\s*)?=\s*"
+        for m in re.finditer(r"\b(?:const(?:\s+(?:string|char|std::string))?|val|let|final\s+[\w.]+)\s+\*?(\w+)"
+                             r"(?:\[\])?\s*(?::\s*[&'\w ]+\s*)?=\s*"
                              r"(\"[^\"\n]*\"|'[^'\n]*')", self.code):
             if self.constants.setdefault(m.group(1), m.group(2)[1:-1]) != m.group(2)[1:-1]:
                 dropped.add(m.group(1))
@@ -1062,7 +1209,7 @@ class Source:
             del self.constants[name]
 
     def line(self, offset):
-        return self.code.count("\n", 0, offset) + 1
+        return bisect.bisect_left(self.newlines, offset) + 1
 
     def add(self, algo, offset, params=None, kind="call", note=None):
         n = self.line(offset)
@@ -1093,6 +1240,8 @@ class Source:
             ch = self.bare[i]
             if ch in "([{":
                 depth += 1
+                if depth > 60:      # generated or hostile, and not worth the time
+                    return args
             elif ch in ")]}":
                 if depth == 0:
                     last = self.code[begin:i].strip()
@@ -1140,6 +1289,12 @@ GO_IMPORTS = {
     "golang.org/x/crypto/curve25519": "X25519",
     "golang.org/x/crypto/chacha20poly1305": "ChaCha20",
     "golang.org/x/crypto/sha3": "SHA-3",
+    "golang.org/x/crypto/md4": "MD4",
+    "golang.org/x/crypto/ripemd160": "RIPEMD-160",
+    "golang.org/x/crypto/blake2b": "BLAKE2",
+    "golang.org/x/crypto/blake2s": "BLAKE2",
+    "golang.org/x/crypto/blowfish": "Blowfish",
+    "golang.org/x/crypto/openpgp/elgamal": "ElGamal",
     "github.com/cloudflare/circl/kem/mlkem/mlkem512": "ML-KEM",
     "github.com/cloudflare/circl/kem/mlkem/mlkem768": "ML-KEM",
     "github.com/cloudflare/circl/kem/mlkem/mlkem1024": "ML-KEM",
@@ -1169,6 +1324,11 @@ GO_FUNCS = {
     "ML-DSA": r"GenerateKey|New\w+|Sign\w*|Verify\w*",
     "X25519": r"X25519|ScalarMult|ScalarBaseMult",
     "ChaCha20": r"New|NewX",
+    "MD4": r"New",
+    "RIPEMD-160": r"New",
+    "BLAKE2": r"New\w*|Sum\w*",
+    "Blowfish": r"NewCipher|NewSaltedCipher",
+    "ElGamal": r"Encrypt|Decrypt",
 }
 
 
@@ -1237,8 +1397,7 @@ def scan_go(path, text):
         if package == "math/big":
             for m, args in src.calls(r"\.Exp"):
                 if len(args) == 3 and args[2] != "nil":
-                    src.add("UNRESOLVED", m.start(), kind="unresolved",
-                            note="modular exponentiation: possible hand-rolled Diffie-Hellman or RSA")
+                    src.add("UNRESOLVED", m.start(), kind="unresolved", note=MODEXP_NOTE)
     src.scan_literals()
     return src.findings
 
@@ -1265,6 +1424,14 @@ BC_CLASSES = [
     (r"MLKEM\w+", "ML-KEM"),
     (r"MLDSA\w+", "ML-DSA"),
     (r"MD5Digest", "MD5"),
+    (r"MD4Digest", "MD4"),
+    (r"MD2Digest", "MD2"),
+    (r"RIPEMD160Digest", "RIPEMD-160"),
+    (r"Blake2[bs]Digest", "BLAKE2"),
+    (r"BlowfishEngine", "Blowfish"),
+    (r"RC2Engine", "RC2"),
+    (r"CamelliaEngine", "Camellia"),
+    (r"ElGamal\w*(?:Engine|Generator)", "ElGamal"),
     (r"SHA1Digest", "SHA-1"),
     (r"DESEngine", "DES"),
     (r"DESedeEngine", "3DES"),
@@ -1329,9 +1496,7 @@ def scan_java(path, text):
         for pattern, algo in BC_CLASSES:
             for m in src.find(rf"\bnew\s+(?:{pattern})\s*\("):
                 src.add(role if algo == "EC" else algo, m.start())
-    for m in src.find(r"\.modPow\s*\("):
-        src.add("UNRESOLVED", m.start(), kind="unresolved",
-                note="modular exponentiation: possible hand-rolled Diffie-Hellman or RSA")
+    modexp(src, r"\.modPow\s*\(")
     src.scan_literals()
     return src.findings
 
@@ -1351,6 +1516,7 @@ JS_MODULES = {
     "@noble/post-quantum/slh-dsa": "SLH-DSA",
     "md5": "MD5", "js-md5": "MD5", "blueimp-md5": "MD5", "spark-md5": "MD5",
     "sha1": "SHA-1", "js-sha1": "SHA-1",
+    "blakejs": "BLAKE2", "ripemd160": "RIPEMD-160",
 }
 
 JS_KEY_TYPES = {"rsa": "RSA", "rsa-pss": "RSA", "ec": "EC", "dsa": "DSA", "dh": "DH",
@@ -1477,7 +1643,7 @@ def scan_js(path, text):
         for m, args in src.calls(r"\bnew\s+(?:[\w$]+\.)?(?:EC|ec|eddsa|EdDSA)"):
             name = src.literal(args[0]) if args else None
             src.add_all((curve_alg(name, role) if name else []) or [(role, None)], m.start())
-    for m in src.find(r"\bCryptoJS\.(?:algo\.)?(MD5|SHA1|SHA256|SHA224|SHA384|SHA512|TripleDES|DES|RC4|AES)\b"):
+    for m in src.find(r"\bCryptoJS\.(?:algo\.)?(MD5|SHA1|SHA256|SHA224|SHA384|SHA512|TripleDES|DES|RC4|AES|RIPEMD160|Blowfish)\b"):
         src.add_all(hash_alg(m.group(1)) or cipher_alg(m.group(1)), m.start())
     for m in src.find(r"\bCryptoJS\.Hmac(MD5|SHA\d+)\b"):
         src.add_all(hmac_alg(m.group(1)), m.start())
@@ -1502,6 +1668,619 @@ def scan_js(path, text):
             src.add(JS_MODULES[module], offset, kind="import")
     src.scan_literals()
     return src.findings
+
+
+# ---------------------------------------------------------------------------
+# Rules shared by the scanners below
+# ---------------------------------------------------------------------------
+
+MODEXP_NOTE = "modular exponentiation: possible hand-rolled Diffie-Hellman or RSA"
+
+
+def named(src, m, what, arg, parse):
+    """An algorithm passed by name: report it, or say that it could not be read."""
+    value = src.literal(arg) if arg else None
+    algs = parse(value) if value else []
+    src.add_all(algs, m.start())
+    if not algs:
+        src.unresolved(m.start(), what, value)
+
+
+def modexp(src, pattern):
+    for m in src.find(pattern):
+        src.add("UNRESOLVED", m.start(), kind="unresolved", note=MODEXP_NOTE)
+
+
+def key_type_alg(s, role="ECDSA"):
+    """A key type or fetchable algorithm as OpenSSL 3 names it."""
+    low = s.lower().replace("_", "-")
+    table = {"rsa": "RSA", "rsa-pss": "RSA", "rsassa-pss": "RSA", "dsa": "DSA", "dh": "DH", "dhx": "DH",
+             "ecdsa": "ECDSA", "ecdh": "ECDH"}
+    if low in table:
+        return [(table[low], None)]
+    return [(role, None)] if low == "ec" else curve_alg(low, role) or pq_alg(low)
+
+
+def digits(arg):
+    m = re.search(r"\b(\d{3,5})\b", arg or "")
+    return m.group(1) if m else None
+
+
+# ---------------------------------------------------------------------------
+# C, C++ and Objective-C
+# ---------------------------------------------------------------------------
+
+_NOT_A_TYPE = {"return", "else", "do", "throw", "goto", "case", "co_return", "co_await", "co_yield", "and", "or", "not"}
+
+
+def c_declares(src, start):
+    """Whether the name at start is being declared: it follows a type, not an operator."""
+    before = src.bare[max(0, start - 200):start].rstrip(" \t")
+    if before.endswith("\n"):
+        last = before.rstrip().rsplit("\n", 1)[-1].lstrip()
+        if last.startswith("#"):
+            return False
+    before = before.rstrip()
+    word = re.search(r"\w+$", before)
+    if word:
+        return word.group(0) not in _NOT_A_TYPE
+    return bool(re.search(r"\w[ \t]*\*+$", before)) and not re.search(r"[=(,]\s*\w+\s*\*+$", before)
+
+
+# (function names, algorithm, index of the argument that holds the size)
+C_CALLS = [
+    (r"RSA_generate_key", "RSA", 0),
+    (r"RSA_generate_key_ex|RSA_generate_multi_prime_key", "RSA", 1),
+    (r"EVP_RSA_gen", "RSA", 0),
+    (r"EVP_PKEY_CTX_set_rsa_keygen_bits", "RSA", 1),
+    (r"RSA_(?:sign|verify|public_encrypt|private_decrypt|private_encrypt|public_decrypt)", "RSA", None),
+    (r"ECDSA_(?:do_)?(?:sign|verify)(?:_ex)?", "ECDSA", None),
+    (r"ECDH_compute_key", "ECDH", None),
+    (r"DSA_generate_parameters(?:_ex)?", "DSA", 1),
+    (r"DSA_(?:generate_key|(?:do_)?(?:sign|verify))", "DSA", None),
+    (r"DH_generate_parameters_ex", "DH", 1),
+    (r"DH_(?:generate_key|compute_key(?:_padded)?)", "DH", None),
+    (r"DH_get_2048_\d+", "DH", None),
+    (r"(?:X25519|X25519_keypair)", "X25519", None),
+    (r"ED25519_(?:sign|verify|keypair)", "Ed25519", None),
+    (r"AES_set_(?:en|de)crypt_key", "AES", 1),
+    (r"DES_ede3?_\w+|DES_ecb3_encrypt", "3DES", None),
+    (r"DES_(?:ecb|ncbc|cbc|cfb|ofb)\w*_encrypt", "DES", None),
+    (r"RC4", "RC4", None),
+    (r"BF_(?:ecb|cbc|cfb64|ofb64)_encrypt", "Blowfish", None),
+    # mbed TLS
+    (r"mbedtls_rsa_gen_key", "RSA", 3),
+    (r"mbedtls_rsa_(?:pkcs1|rsaes|rsassa)_\w+", "RSA", None),
+    (r"mbedtls_ecdsa_(?:sign|verify|genkey|write_signature|read_signature)\w*", "ECDSA", None),
+    (r"mbedtls_ecdh_(?:gen_public|compute_shared|calc_secret|make_public|make_params)", "ECDH", None),
+    (r"mbedtls_dhm_(?:calc_secret|make_public|make_params)", "DH", None),
+    # wolfSSL
+    (r"wc_MakeRsaKey", "RSA", 1),
+    (r"wc_Rsa(?:PublicEncrypt|PrivateDecrypt|SSL_Sign|SSL_Verify|PSS_Sign|PSS_Verify)\w*", "RSA", None),
+    (r"wc_ecc_(?:sign|verify)_hash\w*", "ECDSA", None),
+    (r"wc_ecc_shared_secret\w*", "ECDH", None),
+    (r"wc_curve25519_(?:make_key|shared_secret\w*)", "X25519", None),
+    (r"wc_ed25519_(?:make_key|sign_msg|verify_msg)", "Ed25519", None),
+    (r"wc_Dh(?:GenerateKeyPair|Agree)", "DH", None),
+    # libsodium
+    (r"crypto_(?:box|kx|scalarmult)(?:_(?:keypair|seed_keypair|easy|open_easy|seal|seal_open|detached|base"
+     r"|client_session_keys|server_session_keys|curve25519\w*))?", "X25519", None),
+    (r"crypto_sign(?:_(?:keypair|seed_keypair|open|detached|verify_detached|final_create|final_verify"
+     r"|ed25519\w*))?", "Ed25519", None),
+    (r"crypto_aead_x?chacha20poly1305_\w+", "ChaCha20", None),
+    (r"crypto_generichash(?:_(?:init|blake2b\w*))?", "BLAKE2", None),
+]
+# Every name the C rules start with. Finding the candidates once keeps large files quick.
+_C_CANDIDATE = re.compile(r"(?<![\w.>:])(?=(?:RSA|EC|DSA|DH|X25519|ED25519|AES|DES|RC4|BF|mbedtls|wc|crypto|EVP|HMAC"
+                          r"|HKDF|PKCS5|CC|MD|SHA|RIPEMD|SSL|TLS)\w*\s*\()")
+_C_DIGEST = r"MD2|MD4|MD5|SHA1|SHA224|SHA256|SHA384|SHA512|RIPEMD160"
+_C_EVP = r"EVP_((?:md\d|sha\d|ripemd|rmd|blake2|aes_|des_|rc4|rc2_|bf_|camellia_|chacha20)\w*)"
+_C_HMAC = r"HMAC|HMAC_Init(?:_ex)?|PKCS5_PBKDF2_HMAC|HKDF|EVP_PKEY_CTX_set_hkdf_md"
+_C_NID = r"(?:NID_|MBEDTLS_ECP_DP_|ECC_)(X9_62_prime\w+|sec[pt]\d+[rk]1|SEC[PT]\d+[RK]1|brainpoolP\w+|BP\d+R1|CURVE25519)\b"
+
+
+def c_curve(name, role):
+    return curve_alg(re.sub(r"(?i)^X9_62_", "", name), role) or [(role, None)]
+
+
+def scan_c(path, text):
+    src = Source(path, text, "c")
+    role = ec_role(src.code)
+
+    candidates = [m.start() for m in _C_CANDIDATE.finditer(src.bare) if not c_declares(src, m.start())]
+
+    def calls(pattern):
+        callee = re.compile(rf"(?:{pattern})\s*\(")
+        for start in candidates:
+            m = callee.match(src.bare, start)
+            if m:
+                yield m, src.arguments(m.end())
+
+    for pattern, algo, size in C_CALLS:
+        if pattern.startswith("crypto_") and "sodium" not in src.code:
+            continue
+        for m, args in calls(pattern):
+            src.add(algo, m.start(), digits(args[size]) if size is not None and len(args) > size else None)
+    # Inside an HMAC call the digest is a parameter, not a use of its own.
+    inner = set()
+    for m, args in calls(_C_HMAC):
+        for h in re.finditer(r"\bEVP_(\w+)\s*\(", src.bare[m.end():m.end() + 600]):
+            algs = hmac_alg(h.group(1).replace("_", "-"))
+            if algs and any(h.group(0) in a for a in args):
+                src.add_all(algs, m.start())
+                inner.add(m.end() + h.start())
+                break
+    for m, _ in calls(_C_EVP):
+        if m.start() not in inner:
+            name = m.group(1).replace("_", "-")
+            src.add_all(hash_alg(name) or cipher_alg(name), m.start())
+    if re.search(r"#\s*include\s*[<\"](?:openssl|wolfssl|CommonCrypto|\w*sha|\w*md5)", src.code):
+        for m, _ in calls(rf"(?:CC_)?({_C_DIGEST})(?:_Init)?"):
+            src.add_all(hash_alg(m.group(1)), m.start())
+    for m, _ in calls(r"mbedtls_(md5|sha1|sha256|sha512|ripemd160)(?:_ret|_starts(?:_ret)?)?"):
+        src.add_all(hash_alg(m.group(1)), m.start())
+    for m, _ in calls(r"wc_(?:Init)?(Md5|Sha|Sha256|Sha384|Sha512)(?:Hash)?(?:_ex)?"):
+        src.add_all(hash_alg(m.group(1)), m.start())
+
+    for m, args in calls(r"EC_KEY_new_by_curve_name(?:_ex)?|EC_GROUP_new_by_curve_name(?:_ex)?"
+                         r"|EVP_PKEY_CTX_set_ec_paramgen_curve_nid|mbedtls_ecp_(?:gen_key|group_load)|wc_ecc_make_key_ex"):
+        curve = re.search(_C_NID, " ".join(args))
+        src.add_all(c_curve(curve.group(1), role) if curve else [(role, None)], m.start())
+    for m, args in calls(r"EVP_EC_gen"):
+        name = src.literal(args[0]) if args else None
+        src.add_all((curve_alg(name, role) if name else []) or [(role, None)], m.start())
+    for m, args in calls(r"EVP_PKEY_CTX_new_id|EVP_PKEY_new_raw_(?:private|public)_key"):
+        kind = re.search(r"\bEVP_PKEY_(\w+)", args[0]) if args else None
+        algs = key_type_alg(kind.group(1), role) if kind else []
+        src.add_all(algs, m.start())
+        if not algs and not (kind and kind.group(1) in ("HMAC", "CMAC", "HKDF", "TLS1_PRF", "SCRYPT", "POLY1305")):
+            src.unresolved(m.start(), "EVP key type")
+    for m, args in calls(r"EVP_PKEY_Q_keygen"):
+        kind = src.literal(args[2]) if len(args) > 2 else None
+        algs = key_type_alg(kind, role) if kind else []
+        if algs and len(args) > 3:
+            extra = src.literal(args[3])
+            algs = [(algs[0][0], curve_name(extra) if extra else digits(args[3]))]
+        src.add_all(algs, m.start())
+        if not algs:
+            src.unresolved(m.start(), "EVP_PKEY_Q_keygen", kind)
+    for pattern, index, parse in (
+            (r"EVP_PKEY_CTX_new_from_name|EVP_SIGNATURE_fetch|EVP_KEYEXCH_fetch|EVP_KEM_fetch", 1,
+             lambda s: key_type_alg(s, role)),
+            (r"EVP_MD_fetch", 1, hash_alg), (r"EVP_CIPHER_fetch", 1, cipher_alg),
+            (r"EVP_get_digestbyname", 0, hash_alg), (r"EVP_get_cipherbyname", 0, cipher_alg)):
+        for m, args in calls(pattern):
+            named(src, m, re.match(r"\w+", m.group(0)).group(0), args[index] if len(args) > index else None, parse)
+
+    for m, args in calls(r"SSL_(?:CTX_)?set_m(?:in|ax)_proto_version"):
+        version = re.search(r"\b(SSL3|TLS1(?:_1)?)_VERSION\b", " ".join(args[1:]))
+        if version:
+            src.add({"SSL3": "SSLv3", "TLS1": "TLSv1.0", "TLS1_1": "TLSv1.1"}[version.group(1)], m.start(), kind="config")
+    for m, _ in calls(r"(SSLv3|TLSv1|TLSv1_1)_(?:client_|server_)?method"):
+        src.add_all(protocol_alg(m.group(1)), m.start(), "config")
+    for m, args in calls(r"SSL_(?:CTX_)?(set1_groups_list|set1_curves_list|set_cipher_list|set_ciphersuites)"):
+        value = src.literal(args[1]) if len(args) > 1 else None
+        if value:
+            src.add_all(_groups(value) if "set1" in m.group(1) else _suites(value), m.start(), "config")
+    # Windows CNG and Apple Security name algorithms with constants.
+    for m in src.find(r"\bBCRYPT_(RSA|DSA|DH|ECDSA|ECDH|MD2|MD4|MD5|SHA1|SHA256|SHA384|SHA512|AES|3DES|DES|RC2|RC4"
+                      r"|MLKEM|MLDSA)(?:_P(\d+))?_ALGORITHM\b"):
+        name, bits = m.group(1), m.group(2)
+        algs = hash_alg(name) or pq_alg(name) or key_type_alg(name) or cipher_alg(name)
+        src.add_all([(a, f"P-{bits}" if bits else p) for a, p in algs], m.start(), "reference")
+    apple_keys(src, role)
+    modexp(src, r"(?<![\w.>:])(?:BN_mod_exp(?:_mont)?(?:_consttime)?|mbedtls_mpi_exp_mod|mpz_powm(?:_sec)?)\s*\(")
+    src.scan_literals()
+    return src.findings
+
+
+def apple_keys(src, role):
+    for m in src.find(r"\bkSecAttrKeyType(RSA|EC\w*|DSA)\b"):
+        src.add({"R": "RSA", "E": role, "D": "DSA"}[m.group(1)[0]], m.start(), kind="reference")
+
+
+# ---------------------------------------------------------------------------
+# Swift
+# ---------------------------------------------------------------------------
+
+def scan_swift(path, text):
+    src = Source(path, text, "c")
+    role = ec_role(src.code)
+    if re.search(r"^[ \t]*(?:@\w+[ \t]+)?import[ \t]+(?:CryptoKit|Crypto)\b", src.code, re.M):
+        for m in src.find(r"\bHMAC\s*<\s*(?:Insecure\.)?(MD5|SHA1|SHA256|SHA384|SHA512)\s*>"):
+            src.add_all(hmac_alg(m.group(1)), m.start())
+        for m in src.find(r"\b(?:Insecure\.(MD5|SHA1)|(?<![.\w])(SHA256|SHA384|SHA512))(?=\s*[.(])"):
+            src.add_all(hash_alg(m.group(1) or m.group(2)), m.start())
+        for m in src.find(r"\bP(256|384|521)\.(Signing|KeyAgreement)\.\w+\s*[(]"):
+            src.add("ECDSA" if m.group(2) == "Signing" else "ECDH", m.start(), f"P-{m.group(1)}")
+        for m in src.find(r"\bCurve25519\.(Signing|KeyAgreement)\.\w+\s*[(]"):
+            src.add("Ed25519" if m.group(1) == "Signing" else "X25519", m.start())
+        for m in src.find(r"\bMLKEM(768|1024)\.\w+\s*[(]"):
+            src.add("ML-KEM", m.start(), m.group(1))
+        for m in src.find(r"\bMLDSA(65|87)\.\w+\s*[(]"):
+            src.add("ML-DSA", m.start(), m.group(1))
+        for m in src.find(r"\b(AES\.(?:GCM|KeyWrap)|ChaChaPoly)\.\w+\s*\("):
+            src.add("AES" if m.group(1)[0] == "A" else "ChaCha20", m.start())
+    for m in src.find(r"\bCC_(MD5|SHA1|SHA256|SHA384|SHA512)\s*\("):
+        src.add_all(hash_alg(m.group(1)), m.start())
+    apple_keys(src, role)
+    src.scan_literals()
+    return src.findings
+
+
+# ---------------------------------------------------------------------------
+# C#
+# ---------------------------------------------------------------------------
+
+_CS_NAMES = {"RSA": "RSA", "ECDsa": "ECDSA", "ECDiffieHellman": "ECDH", "DSA": "DSA", "Aes": "AES", "AesGcm": "AES",
+             "AesCcm": "AES", "Rijndael": "AES", "TripleDES": "3DES", "DES": "DES", "RC2": "RC2",
+             "ChaCha20Poly1305": "ChaCha20"}
+_CS_HASH = r"MD5|SHA1|SHA256|SHA384|SHA512|SHA3_\d{3}|RIPEMD160"
+_CS_PROTOCOLS = {"Ssl2": "SSLv2", "Ssl3": "SSLv3", "Tls": "TLSv1.0", "Tls11": "TLSv1.1"}
+
+
+def cs_params(algo, args):
+    joined = " ".join(args)
+    if algo in ("RSA", "DSA", "AES"):
+        return digits(args[0]) if args and re.fullmatch(r"(?:\w+\s*:\s*)?\d+", args[0]) else None
+    if algo in ("ECDSA", "ECDH"):
+        m = re.search(r"\bNamedCurves\.(\w+)", joined)
+        if m:
+            return curve_name(m.group(1))
+        m = re.fullmatch(r"(256|384|521)", joined)
+        return f"P-{m.group(1)}" if m else None
+    return None
+
+
+def scan_csharp(path, text):
+    src = Source(path, text, "cs")
+    role = ec_role(src.code)
+    names = "|".join(sorted(_CS_NAMES, key=len, reverse=True))
+    for m, args in src.calls(rf"(?<![\w.])(?:System\.Security\.Cryptography\.)?({names}|{_CS_HASH})"
+                             r"\.(?:Create|(?:Try)?HashData(?:Async)?)"):
+        algo = _CS_NAMES.get(m.group(1))
+        src.add_all([(algo, cs_params(algo, args))] if algo else hash_alg(m.group(1)), m.start())
+    for m, args in src.calls(rf"\bnew\s+(?:[\w.]+\.)?({names}|{_CS_HASH})"
+                             r"(?:CryptoServiceProvider|Cng|OpenSsl|Managed)?"):
+        algo = _CS_NAMES.get(m.group(1))
+        src.add_all([(algo, cs_params(algo, args))] if algo else hash_alg(m.group(1)), m.start())
+    for m in src.find(r"\b(?:new\s+)?HMAC(MD5|SHA1|SHA256|SHA384|SHA512|SHA3_\d+)(?:\.HashData(?:Async)?)?\s*\("):
+        src.add_all(hmac_alg(m.group(1)), m.start())
+    for m in src.find(rf"\bHashAlgorithmName\.({_CS_HASH})\b"):
+        src.add_all(hash_alg(m.group(1)), m.start(), "reference")
+    for m, args in src.calls(r"\b(?:HashAlgorithm|CryptoConfig|SymmetricAlgorithm|AsymmetricAlgorithm)"
+                             r"\.Create(?:FromName)?"):
+        if args:
+            named(src, m, "algorithm by name", args[0],
+                  lambda s: hash_alg(s) or key_type_alg(s, role) or cipher_alg(s))
+    for m in src.find(r"\b(?:SslProtocols|SecurityProtocolType)\.(Ssl2|Ssl3|Tls11|Tls)\b"):
+        src.add(_CS_PROTOCOLS[m.group(1)], m.start(), kind="config")
+    for m in src.find(r"\bSecurityAlgorithms\.(Rsa|Ecdsa|Hmac)\w*?(Sha\d+)?\w*"):
+        digest = hmac_alg(m.group(2)) if m.group(2) else []
+        algs = {"Rsa": [("RSA", None)], "Ecdsa": [("ECDSA", None)], "Hmac": digest or [("HMAC", None)]}[m.group(1)]
+        src.add_all(algs, m.start(), "reference")
+    for m in src.find(r"\bML(Kem|Dsa)Algorithm\.ML(?:Kem|Dsa)(\d+)\b"):
+        src.add(f"ML-{m.group(1).upper()}", m.start(), m.group(2), "reference")
+    if "Org.BouncyCastle" in src.code:
+        for pattern, algo in BC_CLASSES:
+            for m in src.find(rf"\bnew\s+(?:{pattern})\s*\("):
+                src.add(role if algo == "EC" else algo, m.start())
+    modexp(src, r"\bBigInteger\.ModPow\s*\(|\.ModPow\s*\(")
+    src.scan_literals()
+    return src.findings
+
+
+# ---------------------------------------------------------------------------
+# Rust
+# ---------------------------------------------------------------------------
+
+RUST_CURVES = {"p192": "P-192", "p224": "P-224", "p256": "P-256", "p384": "P-384", "p521": "P-521", "k256": "secp256k1"}
+RUST_CRATES = {
+    "rsa": "RSA", "ed25519_dalek": "Ed25519", "ed25519": "Ed25519", "ed25519_zebra": "Ed25519",
+    "x25519_dalek": "X25519", "dsa": "DSA", "md5": "MD5", "md4": "MD4", "md2": "MD2", "sha1": "SHA-1",
+    "sha1_smol": "SHA-1", "sha2": "SHA-256", "sha3": "SHA-3", "ripemd": "RIPEMD-160", "blake2": "BLAKE2",
+    "aes": "AES", "aes_gcm": "AES", "aes_gcm_siv": "AES", "des": "DES", "rc4": "RC4", "rc2": "RC2",
+    "blowfish": "Blowfish", "camellia": "Camellia", "chacha20": "ChaCha20", "chacha20poly1305": "ChaCha20",
+    "ml_kem": "ML-KEM", "ml_dsa": "ML-DSA", "slh_dsa": "SLH-DSA",
+}
+RUST_OTHER = {"ring", "aws_lc_rs", "openssl", "boring", "jsonwebtoken", "rustls", "tokio_rustls", "hmac"}
+_RUST_QUIET = {"BLAKE2", "AES", "ChaCha20"}
+
+
+def rust_uses(src):
+    """{local name: (full path, offset)} from every use declaration, groups flattened."""
+    names = {}
+
+    def tree(text, prefix, offset):
+        depth, start, parts = 0, 0, []
+        for i, ch in enumerate(text + ","):
+            depth += (ch == "{") - (ch == "}")
+            if ch == "," and depth == 0:
+                parts.append(text[start:i].strip())
+                start = i + 1
+        for part in filter(None, parts):
+            group = re.fullmatch(r"((?:\w+\s*::\s*)*)\{([\s\S]*)\}", part)
+            if group:
+                tree(group.group(2), prefix + re.findall(r"\w+", group.group(1)), offset)
+                continue
+            m = re.fullmatch(r"((?:\w+\s*::\s*)*)([\w*]+)(?:\s+as\s+(\w+))?", part)
+            if m:
+                path = prefix + re.findall(r"\w+", m.group(1)) + ([] if m.group(2) == "self" else [m.group(2)])
+                if path:
+                    names.setdefault(m.group(3) or path[-1], (path, offset))
+
+    for m in re.finditer(r"\buse\s+(?:::)?([^;]+);", src.bare):
+        tree(m.group(1), [], m.start())
+    return names
+
+
+def rust_alg(path, role, args=()):
+    """(algorithm, params) list for a fully qualified path."""
+    crate, last = path[0], path[-1]
+    if crate in RUST_CURVES:
+        part = "ECDH" if "ecdh" in path else "ECDSA" if "ecdsa" in path else role
+        return [(part, RUST_CURVES[crate])]
+    if crate in ("ring", "aws_lc_rs"):
+        for name in reversed(path):
+            up = name.upper()
+            if up.startswith("SHA"):
+                return hash_alg(re.sub(r"_FOR_LEGACY.*", "", up))
+            if up.startswith("HMAC_SHA"):
+                return hmac_alg(re.sub(r"_FOR_LEGACY.*", "", up).replace("_", "-"))
+            if up.startswith("RSA"):
+                return [("RSA", None)]
+            m = re.match(r"(ECDSA|ECDH)_P(\d+)", up)
+            if m:
+                return [(m.group(1), f"P-{m.group(2)}")]
+            m = re.match(r"ML_(KEM|DSA)_(\d+)", up)
+            if m:
+                return [(f"ML-{m.group(1)}", m.group(2))]
+            for prefix, algo in (("ECDSA", "ECDSA"), ("ED25519", "Ed25519"), ("X25519", "X25519")):
+                if up.startswith(prefix):
+                    return [(algo, None)]
+            algs = cipher_alg(name.replace("_", "-")) if name.isupper() or "_" in name else []
+            if algs:
+                return algs
+        return []
+    if crate in ("openssl", "boring"):
+        owner = path[-2] if len(path) > 1 else ""
+        if owner == "MessageDigest":
+            return hash_alg(last)
+        if owner in ("Cipher", "Crypter"):
+            return cipher_alg(last.replace("_", "-"))
+        if owner == "Nid":
+            return curve_alg(re.sub(r"^X9_62_", "", last), role)
+        if owner == "SslVersion":
+            return {"SSL3": [("SSLv3", None)], "TLS1": [("TLSv1.0", None)], "TLS1_1": [("TLSv1.1", None)]}.get(last, [])
+        if owner == "PKey":
+            m = re.search(r"(x25519|x448|ed25519|ed448)$", last)
+            return curve_alg(m.group(1)) if m else []
+        algo = {"Rsa": "RSA", "RsaPrivateKeyBuilder": "RSA", "Dsa": "DSA", "Dh": "DH", "EcdsaSig": "ECDSA"}.get(owner)
+        return [(algo, digits(args[0]) if args and last.startswith("generate") else None)] if algo else []
+    if crate == "jsonwebtoken":
+        return JOSE.get(last, []) if "Algorithm" in path else []
+    if crate in ("rustls", "tokio_rustls"):
+        return group_alg(last) if "kx_group" in path else []
+    algo = RUST_CRATES.get(crate)
+    if not algo:
+        return []
+    for name in reversed(path[1:]):
+        if algo in ("ML-KEM", "ML-DSA"):
+            m = re.match(r"Ml(?:Kem|Dsa)(\d+)", name)
+            if m:
+                return [(algo, m.group(1))]
+        elif algo in ("SHA-256", "SHA-3", "BLAKE2", "MD5", "SHA-1", "RIPEMD-160", "MD4", "MD2"):
+            found = hash_alg(name)
+            if found:
+                return found
+        elif algo in ("AES", "DES", "Camellia"):
+            if name.startswith("Tdes"):
+                return [("3DES", None)]
+            found = cipher_alg(name)
+            if found:
+                return found
+    if algo == "RSA" and len(path) > 2 and path[-1] == "new" and path[-2] in ("RsaPrivateKey", "PrivateKey") and len(args) > 1:
+        return [("RSA", digits(args[1]))]
+    # A crate that holds several algorithms says nothing until one of them is named.
+    return [] if crate in ("sha2", "sha3", "blake2") else [(algo, None)]
+
+
+def scan_rust(path, text):
+    src = Source(path, text, "rust")
+    role = ec_role(src.code)
+    uses = rust_uses(src)
+    # A module declared here shadows a crate of the same name.
+    known = (set(RUST_CRATES) | set(RUST_CURVES) | RUST_OTHER) - set(re.findall(r"\bmod\s+(\w+)", src.bare))
+    code = re.sub(r"\buse\s+[^;]+;", lambda m: _blank(m.group(0)), src.bare)
+
+    def resolve(expression):
+        parts = re.findall(r"\w+", re.sub(r"<[^<>]*>", "", expression))
+        if parts and parts[0] in uses:
+            parts = uses[parts[0]][0] + parts[1:]
+        return parts if parts and parts[0] in known else None
+
+    found = set()
+    inner = []
+    for m in re.finditer(r"\b(?:Simple)?Hmac\s*(?:::)?\s*<\s*([\w:]+)", code):
+        full = resolve(m.group(1))
+        digest = rust_alg(full, role) if full else []
+        if digest:
+            src.add("HMAC", m.start(), "-".join(filter(None, digest[0])))
+            inner.append((m.start(), m.end()))
+            found.add(full[0])
+    for m in re.finditer(r"(?<![\w:.])\w+(?:\s*::\s*(?:<[^<>()]*>|\w+))*", code):
+        if any(a <= m.start() < b for a, b in inner):
+            continue
+        full = resolve(m.group(0))
+        if not full or len(full) < 2:
+            continue
+        called = re.match(r"\s*\(", code[m.end():m.end() + 20])
+        constant = re.fullmatch(r"[A-Z][A-Z0-9_]+", full[-1]) or "Algorithm" in full[:-1]
+        generic = re.search(r"<\s*$", code[max(0, m.start() - 5):m.start()]) and RUST_CRATES.get(full[0]) in (
+            "AES", "DES", "Camellia", "Blowfish", "RC4")
+        if not (called or constant or generic):
+            continue
+        args = src.arguments(m.end() + called.end()) if called else []
+        algs = rust_alg(full, role, args)
+        src.add_all(algs, m.start(), "call" if called else "reference")
+        if algs:
+            found.add(full[0])
+    for m, args in src.calls(r"\bEcKey::\w+"):
+        if "openssl" in src.code:
+            src.add(role, m.start())
+    # Only a type was imported: the crate is here, but this file does not show it running.
+    for full, offset in uses.values():
+        if full[0] not in found and full[0] in known and full[0] not in RUST_OTHER:
+            src.add_all(rust_alg(full, role), offset, "import")
+            found.add(full[0])
+    modexp(src, r"\.modpow\s*\(")
+    src.scan_literals()
+    return src.findings
+
+
+# ---------------------------------------------------------------------------
+# Ruby
+# ---------------------------------------------------------------------------
+
+def ruby_arguments(src, end):
+    """Arguments with or without parentheses. end is just after the method name."""
+    m = re.match(r"\s*\(", src.bare[end:end + 10])
+    if m:
+        return src.arguments(end + m.end())
+    if src.bare[end:end + 1] != " ":
+        return []
+    line = src.bare[end:end + 400].split("\n", 1)[0]
+    stop = re.search(r"[;)}\]]|\s(?:do|if|unless|and|or|rescue)\b|\s[=?&|]", line)
+    line = src.code[end:end + (stop.start() if stop else len(line))]
+    return [a.strip() for a in line.split(",")] if line.strip() else []
+
+
+def scan_ruby(path, text):
+    src = Source(path, text, "ruby")
+    role = ec_role(src.code)
+    openssl = r"(?<![\w:])(?:::)?OpenSSL::"
+    for m in src.find(openssl + r"PKey::(RSA|EC|DSA|DH)\.(?:new|generate)\b"):
+        args = ruby_arguments(src, m.end())
+        algo = role if m.group(1) == "EC" else m.group(1)
+        name = src.literal(args[0]) if args else None
+        size = curve_name(name) if name and m.group(1) == "EC" else None
+        if m.group(1) != "EC" and args and args[0].isdigit():
+            size = args[0]
+        src.add(algo, m.start(), size)
+    for m in src.find(openssl + r"PKey\.(?:generate_key|generate_parameters|new_raw_\w+_key)\b"):
+        args = ruby_arguments(src, m.end())
+        named(src, m, "OpenSSL::PKey key type", args[0] if args else None, lambda s: key_type_alg(s, role))
+    for m in src.find(r"(?<![\w:])(?:::)?(?:OpenSSL::)?Digest::(MD5|SHA1|RMD160|SHA2|SHA224|SHA256|SHA384|SHA512)\b"):
+        bits = re.match(r"\.new\(\s*(\d+)", src.bare[m.end():m.end() + 30]) if m.group(1) == "SHA2" else None
+        before = src.bare[max(0, m.start() - 60):m.start()]
+        if re.search(r"HMAC\.\w+[\s(]+$", before):
+            continue
+        name = f"SHA{bits.group(1) if bits else 256}" if m.group(1) == "SHA2" else m.group(1)
+        src.add_all(hash_alg(name), m.start())
+    for m in src.find(openssl + r"Digest(?:\.(?:new|digest|hexdigest))?(?=[\s(])"):
+        args = ruby_arguments(src, m.end())
+        if args:
+            named(src, m, "OpenSSL::Digest", args[0], hash_alg)
+    for m in src.find(openssl + r"(HMAC\.(?:new|digest|hexdigest|base64digest)|KDF\.pbkdf2_hmac|KDF\.hkdf)\b"):
+        args = ruby_arguments(src, m.end())
+        pick = args[1:] if m.group(1) == "HMAC.new" else args[:1] if "HMAC" in m.group(1) else [
+            a.split(":", 1)[1].strip() for a in args if a.startswith("hash:")]
+        const = re.search(r"Digest::(\w+)|Digest(?:\.new)?\(?\s*[\"']([\w-]+)", " ".join(pick))
+        name = (const.group(1) or const.group(2)) if const else src.literal(pick[0]) if pick else None
+        src.add_all((hmac_alg(name) if name else []) or [("HMAC", None)], m.start())
+    for m in src.find(openssl + r"Cipher(::\w+)?\.new\b"):
+        args = ruby_arguments(src, m.end())
+        if m.group(1):
+            src.add_all([(a, p or (digits(args[0]) if args and a == "AES" else None))
+                         for a, p in cipher_alg(m.group(1)[2:])], m.start())
+        else:
+            named(src, m, "OpenSSL::Cipher", args[0] if args else None, cipher_alg)
+    for m in src.find(r"\bSSL::(SSL3|TLS1(?:_1)?)_VERSION\b"):
+        src.add({"SSL3": "SSLv3", "TLS1": "TLSv1.0", "TLS1_1": "TLSv1.1"}[m.group(1)], m.start(), kind="config")
+    for m in re.finditer(r"\bssl_version\s*(?:=|:|=>)\s*[:\"'](SSLv3|TLSv1(?:_1)?)\b", src.code):
+        src.add_all(protocol_alg(m.group(1)), m.start(), "config")
+    for m in src.find(r"\bRbNaCl::(PrivateKey|SigningKey|VerifyKey|SimpleBox|Box)\b|(?<![\w:])Ed25519::(?:Signing|Verify)Key\b"):
+        src.add("X25519" if m.group(1) in ("PrivateKey", "Box") else "ChaCha20" if m.group(1) == "SimpleBox" else "Ed25519",
+                m.start()) if m.group(1) != "SimpleBox" else None
+    modexp(src, r"\.mod_exp\b")
+    src.scan_literals()
+    return src.findings
+
+
+# ---------------------------------------------------------------------------
+# PHP
+# ---------------------------------------------------------------------------
+
+_PHP = r"(?<![\w>:$\\])(?<!function )\\?"
+
+
+def scan_php(path, text):
+    # Only what is inside the PHP tags. The rest is HTML, where an apostrophe opens nothing.
+    out, end = [], 0
+    for m in re.finditer(r"<\?(?:php\b|=)([\s\S]*?)(?:\?>|\Z)", text, re.I):
+        out += [_blank(text[end:m.start(1)]), m.group(1)]
+        end = m.end(1)
+    src = Source(path, "".join(out) + _blank(text[end:]), "php")
+    src.raw = text.split("\n")
+
+    for m, args in src.calls(_PHP + r"(md5|sha1)(?:_file)?"):
+        if args:
+            src.add_all(hash_alg(m.group(1)), m.start())
+    for m, args in src.calls(_PHP + r"(hash|hash_init|hash_file|hash_hmac|hash_hmac_file|hash_pbkdf2|hash_hkdf)"):
+        name = src.literal(args[0]) if args else None
+        if name and re.match(r"crc|adler|fnv|joaat|xxh|murmur", name):
+            continue
+        keyed = re.search(r"hmac|pbkdf2|hkdf", m.group(1)) or (m.group(1) == "hash_init" and "HASH_HMAC" in " ".join(args))
+        named(src, m, m.group(1), args[0] if args else None, hmac_alg if keyed else hash_alg)
+    for m in src.find(r"\bOPENSSL_KEYTYPE_(RSA|EC|DSA|DH)\b"):
+        # The options are an array, and the size is usually in the same one.
+        near = src.code[max(0, m.start() - 300):m.end() + 300]
+        algo = ec_role(src.code) if m.group(1) == "EC" else m.group(1)
+        size = re.search(r"['\"]private_key_bits['\"]\s*(?:=>|\]\s*=)\s*(\d+)", near)
+        curve = re.search(r"['\"]curve_name['\"]\s*(?:=>|\]\s*=)\s*['\"](\w+)", near)
+        src.add(algo, m.start(), curve_name(curve.group(1)) if curve and m.group(1) == "EC"
+                else size.group(1) if size and m.group(1) != "EC" else None)
+    for m in src.find(_PHP + r"openssl_(?:public|private)_(?:en|de)crypt\s*\("):
+        src.add("RSA", m.start())
+    for m, args in src.calls(_PHP + r"(openssl_sign|openssl_verify)"):
+        src.unresolved(m.start(), f"{m.group(1)}: the key decides RSA, DSA or ECDSA")
+        if len(args) > 3:
+            const = re.search(r"OPENSSL_ALGO_(\w+)", args[3])
+            name = const.group(1) if const else src.literal(args[3])
+            src.add_all(hash_alg(name) if name else [], m.start())
+    for m, args in src.calls(_PHP + r"(openssl_encrypt|openssl_decrypt|openssl_digest)"):
+        named(src, m, m.group(1), args[1] if len(args) > 1 else None,
+              hash_alg if m.group(1).endswith("digest") else cipher_alg)
+    for m in src.find(r"\bMCRYPT_(DES|3DES|TRIPLEDES|RIJNDAEL_128|BLOWFISH|RC2|ARCFOUR)\b"):
+        src.add_all([("AES", None)] if m.group(1).startswith("RIJ") else cipher_alg(m.group(1)), m.start(), "reference")
+    for m in src.find(_PHP + r"sodium_crypto_(box|kx|scalarmult|sign|generichash|aead_x?chacha20\w*|aead_aes256gcm)\w*\s*\("):
+        name = m.group(1)
+        src.add_all({"b": [("X25519", None)], "k": [("X25519", None)], "g": [("BLAKE2", None)]}.get(name[0])
+                    or ([("Ed25519", None)] if name == "sign" else [("X25519", None)] if name == "scalarmult"
+                        else [("AES", "256")] if "aes" in name else [("ChaCha20", None)]), m.start())
+    if "phpseclib" in src.code:
+        for m, args in src.calls(r"(?<![\w\\>:$])(RSA|DSA|EC)::createKey"):
+            name = src.literal(args[0]) if args else None
+            if m.group(1) == "EC":
+                src.add_all((curve_alg(name) if name else []) or [("ECDSA", None)], m.start())
+            else:
+                src.add(m.group(1), m.start(), digits(args[0]) if args else None)
+    modexp(src, _PHP + r"(?:gmp_powm|bcpowmod)\s*\(")
+    src.scan_literals()
+    return src.findings
+
+
+# ---------------------------------------------------------------------------
+# Vue and Svelte: JavaScript inside <script>
+# ---------------------------------------------------------------------------
+
+def scan_component(path, text):
+    out, end = [], 0
+    for m in re.finditer(r"<script\b[^>]{0,500}>([\s\S]*?)</script\s*>", text, re.I):
+        out += [_blank(text[end:m.start(1)]), m.group(1)]
+        end = m.end(1)
+    findings = scan_js(path, "".join(out) + _blank(text[end:]))
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -1870,6 +2649,156 @@ def scan_config(path, text):
 
 
 # ---------------------------------------------------------------------------
+# Infrastructure: Terraform, CloudFormation, cert-manager
+# ---------------------------------------------------------------------------
+
+# Load balancer policies that still accept TLS 1.0 or 1.1.
+# source: AWS Elastic Load Balancing documentation, security policies
+ELB_POLICIES = [
+    (r"ELBSecurityPolicy-(?:2016-08|2015-\d\d|TLS-1-0-\S+|TLS13-1-0-\S+|FS-2018-06)", ["TLSv1.0", "TLSv1.1"]),
+    (r"ELBSecurityPolicy-(?:TLS-1-1-\S+|TLS13-1-1-\S+|FS-1-1-\S+)", ["TLSv1.1"]),
+]
+
+
+def infra_protocol(value):
+    """TLSv1_2016 (CloudFront), TLS_1_0 (Google, API Gateway), TLS1_0 (Azure), 1.0 (Azure)."""
+    for pattern, versions in ELB_POLICIES:
+        if re.fullmatch(pattern, value):
+            return [(v, None) for v in versions]
+    if re.fullmatch(r"(?i)SSLv3", value):
+        return [("SSLv3", None)]
+    m = re.fullmatch(r"(?i)(?:TLS)?[v_]?1(?:[._]([01]))?(?:_20\d\d)?", value)
+    return [("TLSv1.1" if m.group(1) == "1" else "TLSv1.0", None)] if m else []
+
+
+def infra_key(value, size=None, curve=None):
+    algs = cloud_alg(value) or key_type_alg(value)
+    return [(a, p or (curve_name(curve) if curve else None) if a in ("ECDSA", "ECDH")
+             else p or (size if a == "RSA" else None)) for a, p in algs]
+
+
+_TF_KEY_BLOCKS = re.compile(r"tls_(?:private_key|\w*key)|kms|acm|key_vault|certificate|privateca|signer|key_pair|crypto_key")
+_TF_ALGORITHM = {"algorithm", "customer_master_key_spec", "key_spec", "key_algorithm", "signing_algorithm", "key_type"}
+_TLS_ATTRIBUTE = re.compile(r"(?:min(?:imum)?_(?:tls|protocol)(?:_version)?|tls_min(?:imum)?_version|min_tls_version"
+                            r"|minimum_protocol_version|ssl_policy|security_policy)$")
+
+
+def scan_terraform(path, text):
+    src = Source(path, text, "hcl")
+    attribute = re.compile(r"^[ \t]*(\w+)[ \t]*=[ \t]*(?:\"([^\"\n]*)\"|(\d+))[ \t]*$", re.M)
+    for m in attribute.finditer(src.code):
+        if _TLS_ATTRIBUTE.search(m.group(1)) and (m.group(2) or m.group(3)):
+            src.add_all(infra_protocol(m.group(2) or m.group(3)), m.start(1), "config")
+        if m.group(1) == "public_key" and m.group(2):
+            for f in scan_ssh_public(path, m.group(2)):
+                src.add(f.algorithm, m.start(1), f.params, "key")
+    blocks = list(re.finditer(r"^[ \t]*(?:resource|data)[ \t]+\"([^\"]+)\"[ \t]+\"[^\"]*\"[ \t]*\{", src.code, re.M))
+    for block, following in zip(blocks, blocks[1:] + [None]):
+        if not _TF_KEY_BLOCKS.search(block.group(1)):
+            continue
+        depth, end = 1, following.start() if following else len(src.bare)
+        for brace in re.finditer(r"[{}]", src.bare[block.end():end]):
+            depth += 1 if brace.group(0) == "{" else -1
+            if not depth:
+                end = block.end() + brace.start()
+                break
+        found = {m.group(1): (m.group(2) or m.group(3), block.end() + m.start(1))
+                 for m in attribute.finditer(src.code[block.end():end])}
+        size = next((found[k][0] for k in ("rsa_bits", "key_size", "modulus_length") if k in found), None)
+        curve = next((found[k][0] for k in ("ecdsa_curve", "curve", "elliptic_curve") if k in found), None)
+        for key in _TF_ALGORITHM & set(found):
+            value, offset = found[key]
+            src.add_all(infra_key(value, size, curve) if value else [], offset, "config")
+    return src.findings
+
+
+_CLOUDFORMATION = re.compile(r"AWSTemplateFormatVersion|\bType[\"']?\s*:\s*[\"']?AWS::")
+_CERT_MANAGER = re.compile(r"^[ \t-]*apiVersion:[ \t]*[\"']?cert-manager\.io/", re.M)
+
+
+def scan_structured(path, text):
+    """YAML and JSON that describe infrastructure. None when the file is something else."""
+    aws, certs = _CLOUDFORMATION.search(text), _CERT_MANAGER.search(text)
+    if not aws and not certs:
+        return None
+    raw = text.split("\n")
+    text = re.sub(r"(?m)(^|[ \t])#[^\n]*", lambda m: _blank(m.group(0)), text)
+    findings = []
+
+    def add(algs, offset):
+        n = text.count("\n", 0, offset) + 1
+        findings.extend(Finding(a, path, n, raw[n - 1], p, "config") for a, p in algs)
+
+    if aws:
+        for m in re.finditer(r"\b(KeySpec|CustomerMasterKeySpec|KeyAlgorithm|SigningAlgorithm|MinimumProtocolVersion"
+                             r"|SecurityPolicy|SslPolicy|MinimumTlsVersion)[\"']?\s*:\s*[\"']?([\w.-]+)", text):
+            protocol = re.match(r"Min|S.*Policy", m.group(1))
+            add(infra_protocol(m.group(2)) if protocol else infra_key(m.group(2)), m.start(1))
+    if certs:
+        for m in re.finditer(r"^([ \t]*)privateKey:[ \t]*\n((?:\1[ \t]+[^\n]*\n?){1,30})", text, re.M):
+            algo = re.search(r"\balgorithm:\s*[\"']?(\w+)", m.group(2))
+            size = re.search(r"\bsize:\s*(\d+)", m.group(2))
+            size = size.group(1) if size else None
+            if algo:
+                add(infra_key(algo.group(1), size, f"p{size}" if size else None), m.start(2) + algo.start())
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Java keystores
+# ---------------------------------------------------------------------------
+
+def jks_certificates(data):
+    """(alias, DER) for each certificate in a JKS or JCEKS file. These are not encrypted."""
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        if n < 0 or pos + n > len(data):
+            raise ValueError("truncated keystore")
+        pos += n
+        return data[pos - n:pos]
+
+    def number(n):
+        return int.from_bytes(take(n), "big")
+
+    if number(4) not in (0xFEEDFEED, 0xCECECECE):
+        raise ValueError("not a JKS file")
+    version = number(4)
+
+    def certificate():
+        if version == 2:
+            take(number(2))
+        return take(number(4))
+
+    for _ in range(number(4)):
+        tag, alias = number(4), take(number(2)).decode("utf-8", "replace")
+        take(8)
+        if tag == 1:
+            take(number(4))
+            for _ in range(number(4)):
+                yield alias, certificate()
+        elif tag == 2:
+            yield alias, certificate()
+        else:
+            raise ValueError("secret key entries cannot be skipped")
+
+
+def scan_keystore(path, data):
+    findings, certs = [], []
+    try:
+        for n, (alias, blob) in enumerate(jks_certificates(data), 1):
+            # A keystore has no lines, so entries are numbered.
+            add_certificate(path, n, f"keystore entry {alias}", blob, "X.509", findings, certs)
+    except (ValueError, IndexError, TypeError):
+        pass
+    if not certs:
+        findings.append(Finding("UNRESOLVED", path, 1, os.path.basename(path), kind="unresolved",
+                                note="password-protected keystore, contents not read"))
+    return findings, certs
+
+
+# ---------------------------------------------------------------------------
 # Walk
 # ---------------------------------------------------------------------------
 
@@ -1877,7 +2806,14 @@ LANGUAGES = {
     ".py": scan_python, ".pyi": scan_python, ".go": scan_go, ".java": scan_java, ".kt": scan_java,
     ".js": scan_js, ".jsx": scan_js, ".mjs": scan_js, ".cjs": scan_js,
     ".ts": scan_js, ".tsx": scan_js, ".mts": scan_js, ".cts": scan_js,
+    ".vue": scan_component, ".svelte": scan_component,
+    ".kts": scan_java, ".scala": scan_java, ".groovy": scan_java,
+    ".c": scan_c, ".h": scan_c, ".cc": scan_c, ".cpp": scan_c, ".cxx": scan_c, ".hpp": scan_c, ".hh": scan_c,
+    ".hxx": scan_c, ".m": scan_c, ".mm": scan_c, ".swift": scan_swift, ".cs": scan_csharp, ".rs": scan_rust,
+    ".rb": scan_ruby, ".rake": scan_ruby, ".php": scan_php, ".tf": scan_terraform, ".tofu": scan_terraform,
 }
+# Read, but only counted as scanned when they turn out to describe infrastructure.
+STRUCTURED_EXTENSIONS = {".yaml", ".yml", ".json"}
 KEY_EXTENSIONS = {".pem", ".crt", ".cer", ".der", ".key", ".pub", ".csr", ".p8"}
 KEY_NAMES = {"authorized_keys", "known_hosts", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"}
 KEYSTORE_EXTENSIONS = {".p12", ".pfx", ".jks", ".keystore", ".bcfks"}
@@ -1902,17 +2838,35 @@ def scan_file(path, data):
     if ext in KEY_EXTENSIONS or name in KEY_NAMES:
         return scan_key_file(path, data)
     if ext in KEYSTORE_EXTENSIONS:
-        return [Finding("UNRESOLVED", path, 1, name, kind="unresolved",
-                        note="password-protected keystore, contents not read")], []
+        return scan_keystore(path, data)
+    if ext in STRUCTURED_EXTENSIONS:
+        findings = scan_structured(path, data.decode("utf-8", "replace"))
+        return None if findings is None else (findings, [])
     if ext in CONFIG_EXTENSIONS or name in CONFIG_NAMES:
         return scan_config(path, data.decode("utf-8", "replace")), []
     return None
 
 
+ACCEPT_RE = re.compile(r"(?:#|//|/\*|<!--|;)\s*ratchet:\s*accept\s+(\S.*?)\s*(?:\*/|-->)?\s*$")
+
+
+def mark_accepted(findings, data):
+    """Apply "ratchet: accept <reason>" comments, on the line itself or alone on the one above."""
+    if b"ratchet:" not in data:
+        return
+    lines = data.decode("utf-8", "replace").split("\n")
+    for f in findings:
+        for n in (f.line, f.line - 1):
+            m = ACCEPT_RE.search(lines[n - 1]) if 0 < n <= len(lines) else None
+            if m and (n == f.line or not lines[n - 1][:m.start()].strip()):
+                f.accepted = m.group(1)
+                break
+
+
 def is_scannable(name):
     ext = os.path.splitext(name)[1].lower()
     return (ext in LANGUAGES or ext in KEY_EXTENSIONS or ext in KEYSTORE_EXTENSIONS
-            or ext in CONFIG_EXTENSIONS or name in KEY_NAMES or name in CONFIG_NAMES)
+            or ext in CONFIG_EXTENSIONS or ext in STRUCTURED_EXTENSIONS or name in KEY_NAMES or name in CONFIG_NAMES)
 
 
 def walk(root, exclude=()):
@@ -1934,11 +2888,17 @@ def walk(root, exclude=()):
                 continue
             try:
                 if os.path.getsize(full) > MAX_FILE_BYTES:
+                    if os.path.splitext(name)[1].lower() in STRUCTURED_EXTENSIONS:
+                        continue
                     scan.skipped.append((rel, "larger than 5 MB"))
                     continue
                 with open(full, "rb") as fh:
                     data = fh.read()
-                findings, certs = scan_file(full, data)
+                result = scan_file(full, data)
+                if result is None:
+                    continue
+                findings, certs = result
+                mark_accepted(findings, data)
             except SyntaxError as e:
                 scan.skipped.append((rel, f"does not parse as Python 3 (line {e.lineno})"))
                 continue
@@ -2005,6 +2965,8 @@ def algorithm_component(label, group):
         {"name": "ratchet:occurrence_count", "value": str(len(group))},
     ]
     for f in group:
+        if f.accepted:
+            properties.append({"name": "ratchet:accepted", "value": f"{f.path}:{f.line} {f.accepted}"})
         if f.triage:
             properties.append({"name": "ratchet:triage", "value": f"{f.path}:{f.line} {triage_text(f)}"})
     return {
@@ -2014,7 +2976,7 @@ def algorithm_component(label, group):
         "cryptoProperties": crypto,
         "evidence": {"occurrences": [
             {"location": f.path, "line": f.line,
-             "additionalContext": f"{f.kind}: {f.note}" if f.note else f.kind}
+             "additionalContext": ("accepted " if f.accepted else "") + (f"{f.kind}: {f.note}" if f.note else f.kind)}
             for f in group
         ]},
         "properties": properties,
@@ -2065,6 +3027,52 @@ def build_cbom(scan, root):
 
 
 # ---------------------------------------------------------------------------
+# SARIF 2.1.0 output
+# ---------------------------------------------------------------------------
+
+def build_sarif(scan, root):
+    """What needs attention, for code scanning. The full inventory is the CBOM."""
+    prefix = os.path.relpath(root)
+    prefix = "" if prefix == "." or prefix.startswith("..") else prefix.replace(os.sep, "/") + "/"
+    rules, results = {}, []
+    for f in scan.findings:
+        spec = f.spec
+        broken = spec["quantum"] == "broken"
+        if f.kind == "import" or not (broken or spec["classical"] == "broken" or f.kind == "unresolved"):
+            continue
+        rules.setdefault(f.algorithm, {
+            "id": f.algorithm,
+            "shortDescription": {"text": f"{f.algorithm}: quantum vulnerable" if broken
+                                 else "Cryptography that could not be identified" if f.kind == "unresolved"
+                                 else f"{f.algorithm}: already broken"},
+            "fullDescription": {"text": spec["why"]},
+            "help": {"text": f"Migrate to: {spec['replacement']}\nSource: {spec['source']}"},
+        })
+        text = f.note if f.kind == "unresolved" else f"{f.label}. {spec['why']} Migrate to: {spec['replacement']}"
+        result = {
+            "ruleId": f.algorithm,
+            "level": "note" if f.kind == "unresolved" else "warning",
+            "message": {"text": text or spec["why"]},
+            "locations": [{"physicalLocation": {
+                "artifactLocation": {"uri": quote(prefix + f.path)},
+                "region": {"startLine": f.line},
+            }}],
+        }
+        if f.accepted:
+            result["suppressions"] = [{"kind": "inSource", "justification": f.accepted}]
+        results.append(result)
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {"name": "ratchet", "version": VERSION, "rules": list(rules.values()),
+                                "informationUri": "https://github.com/gstn458/Ratchet"}},
+            "results": results,
+        }],
+    }
+
+
+# ---------------------------------------------------------------------------
 # Baseline comparison
 # ---------------------------------------------------------------------------
 
@@ -2079,7 +3087,7 @@ def cbom_counts(bom):
         if props.get("ratchet:quantum_status") != "broken":
             continue
         for occurrence in component.get("evidence", {}).get("occurrences", []):
-            if not occurrence.get("additionalContext", "").startswith("import"):
+            if not occurrence.get("additionalContext", "").startswith(("import", "accepted")):
                 path = re.sub(r"#L\d+$", "", occurrence["location"])
                 counts[(component["name"], path)] += 1
     return counts
@@ -2420,6 +3428,12 @@ def report(scan, root):
         if len(shown) > limit:
             print(f"  ... and {len(shown) - limit} more, all listed in the CBOM")
 
+    accepted = [f for f in scan.findings if f.accepted]
+    if accepted:
+        print("\nACCEPTED             marked in the source, ignored by the gates\n")
+        for f in accepted:
+            print(f"  {f.label}  {f.path}:{f.line}   {f.accepted}")
+
     if scan.skipped:
         print("\nNOT SCANNED          these files are missing from the inventory\n")
         for path, reason in scan.skipped[:10]:
@@ -2432,9 +3446,12 @@ def report(scan, root):
     broken = [f for group in b["broken"].values() for f in group]
     if broken:
         uses = sum(1 for f in broken if f.gates)
+        imports = sum(1 for f in broken if f.kind == "import" and not f.accepted)
+        accepted = len(broken) - uses - imports
         print(f"{plural(len(broken), 'quantum-vulnerable finding')} across "
               f"{plural(len({f.path for f in broken}), 'file')}: "
-              f"{plural(uses, 'use')}, {plural(len(broken) - uses, 'bare import')}.")
+              f"{plural(uses, 'use')}, {plural(imports, 'bare import')}"
+              + (f", {accepted} accepted." if accepted else "."))
     else:
         print("No quantum-vulnerable primitives found.")
     print()
@@ -2461,6 +3478,10 @@ def markdown(scan, comparison=None):
     for key, title in names.items():
         for label, group in sorted(b[key].items(), key=lambda kv: (-len(kv[1]), kv[0])):
             out.append(f"| {cell(label)} | {title} | {len(group)} | {cell(group[0].spec['replacement'])} |")
+    accepted = [f for f in scan.findings if f.accepted]
+    if accepted:
+        out += ["", "### Accepted in the source, ignored by the gates", "", "| Algorithm | Where | Reason |", "|---|---|---|"]
+        out += [f"| {cell(f.label)} | `{cell(f.path)}:{f.line}` | {cell(f.accepted)} |" for f in accepted]
     out += ["", f"{plural(scan.files, 'file')} scanned, {len(scan.skipped)} could not be."]
     return "\n".join(out) + "\n"
 
@@ -2478,6 +3499,7 @@ def parse_args(argv):
     out = p.add_argument_group("output")
     out.add_argument("--cbom", metavar="FILE", help="write a CycloneDX 1.6 CBOM to FILE")
     out.add_argument("--json", action="store_true", help="print the CBOM to stdout instead of a report")
+    out.add_argument("--sarif", metavar="FILE", help="write SARIF 2.1.0 for code scanning to FILE")
     out.add_argument("--markdown", metavar="FILE", help="write a Markdown summary to FILE")
     gate = p.add_argument_group("continuous integration")
     gate.add_argument("--fail-on-vulnerable", action="store_true",
@@ -2501,7 +3523,7 @@ def parse_args(argv):
     if args.test and not args.write:
         p.error("--test needs --write")
     if args.fix and (args.json or args.fail_on_vulnerable or args.baseline or args.triage
-                     or args.cbom or args.markdown):
+                     or args.cbom or args.markdown or args.sarif):
         p.error("--fix does not combine with reporting or gating options")
     return args
 
@@ -2570,6 +3592,10 @@ def main(argv=None):
                 fh.write("\n")
             if not args.json:
                 print(f"CBOM written to {args.cbom}")
+        if args.sarif:
+            with open(args.sarif, "w", encoding="utf-8") as fh:
+                json.dump(build_sarif(scan, args.path), fh, indent=2)
+                fh.write("\n")
         if args.markdown:
             with open(args.markdown, "w", encoding="utf-8") as fh:
                 fh.write(markdown(scan, comparison))

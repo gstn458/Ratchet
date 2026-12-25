@@ -11,7 +11,7 @@ Most organizations cannot currently answer the first question that follows from 
 this, which is where their cryptography actually lives.
 
 Ratchet answers that question for source code, for the keys and certificates checked in
-next to it, and for TLS and SSH configuration.
+next to it, for TLS and SSH configuration, and for infrastructure definitions.
 
 ## Install
 
@@ -32,10 +32,17 @@ python3 ratchet.py /path/to/repo --exclude tests --exclude '*_test.go'
 |---|---|
 | Python | `cryptography`, PyCryptodome, `hashlib`, `hmac`, `ssl`, `rsa`, `ecdsa`, PyNaCl, paramiko keys |
 | Go | the standard `crypto` packages, `x/crypto`, `crypto/tls` settings, golang-jwt, circl |
-| Java, Kotlin | JCA `getInstance` calls, BouncyCastle, java-jwt, jjwt, Guava and commons-codec hashes |
-| JavaScript, TypeScript | Node `crypto`, WebCrypto, node-rsa, elliptic, noble, forge, crypto-js, tweetnacl |
-| Keys and certificates | PEM, DER and OpenSSH, with key sizes and certificate dates |
+| C, C++, Objective-C | OpenSSL, libsodium, mbed TLS, wolfSSL, Windows CNG, CommonCrypto |
+| Rust | RustCrypto and dalek crates, ring, aws-lc-rs, openssl, jsonwebtoken |
+| C# | `System.Security.Cryptography`, `SslProtocols`, `SecurityAlgorithms`, BouncyCastle |
+| Java, Kotlin, Scala, Groovy | JCA `getInstance` calls, BouncyCastle, java-jwt, jjwt, Guava and commons-codec hashes |
+| JavaScript, TypeScript, Vue, Svelte | Node `crypto`, WebCrypto, node-rsa, elliptic, noble, forge, crypto-js, tweetnacl |
+| PHP | `hash`, `openssl_*`, `sodium_*`, phpseclib |
+| Ruby | `OpenSSL`, `Digest`, RbNaCl, ed25519 |
+| Swift | CryptoKit, CommonCrypto, Security framework key types |
+| Keys and certificates | PEM, DER, OpenSSH and JKS, with key sizes and certificate dates |
 | Configuration | nginx, Apache, HAProxy, OpenSSL and OpenSSH |
+| Infrastructure | Terraform, CloudFormation, cert-manager: key specs and minimum TLS versions |
 
 JOSE algorithm names such as `RS256`, and TLS cipher suite names, are recognized in every
 language.
@@ -83,6 +90,7 @@ python3 ratchet.py . --fail-on-vulnerable                       # exit 1 if ther
 ```
 
 Comparison is by algorithm and file, so moving code within a file is not a change.
+Write the baseline again after upgrading Ratchet, because a newer version finds more.
 `--markdown FILE` writes a summary with the difference in it.
 
 As a GitHub Action, no baseline file is needed. It scans the base commit of the pull
@@ -106,6 +114,19 @@ jobs:
 
 Exit codes: 0 is clean, 1 means a gate failed, 2 means Ratchet could not do what was asked.
 
+For findings in GitHub code scanning, `--sarif FILE`, or `sarif: FILE` in the Action, writes
+SARIF 2.1.0 for `github/codeql-action/upload-sarif`.
+
+A finding that has been looked at and is staying can be marked where it is, on the same
+line or in a comment on the line above. A reason is required:
+
+```python
+key = rsa.newkeys(1024)  # ratchet: accept test vectors, never deployed
+```
+
+Accepted findings do not fail a gate. They stay in the CBOM, and the reason is printed in
+the report and in the pull request summary, where a reviewer will see it.
+
 ## Remediation
 
 `--fix` prints a patch that puts a hybrid ML-KEM group ahead of the classical ones in
@@ -121,6 +142,10 @@ python3 ratchet.py . --fix --write --test 'make test'        # apply, undo if te
 Check the version each patch says it needs. OpenSSH before 9.9 and OpenSSL before 3.5 do
 not know the new names, and the service will refuse to start. Go files are only patched
 when `go.mod` declares 1.24 or newer.
+
+The nginx and OpenSSH patches have been run against nginx 1.31 with OpenSSL 3.6 and
+OpenSSH 10.6. A current client moved to the hybrid group, and a client limited to the
+classical ones still connected. The others have not been tested against a live service.
 
 That is as far as mechanical changes safely go. Replacing a signature algorithm or a direct
 RSA call changes wire formats, stored data and the other end of the connection. Ratchet
@@ -185,29 +210,35 @@ knows, such as `MessageDigest.getInstance(name)`. When the call is a wrapper it 
 know, it is missed.
 
 Hand-rolled cryptography is only caught by its modular exponentiation: three-argument `pow`
-in Python, `big.Int.Exp` in Go, `modPow` in Java. It is listed as unresolved, and it can be
-something harmless. Hand-rolled elliptic curves, ciphers and hashes are invisible, and so is
-all of it in JavaScript.
+in Python, and the usual big-integer call in the other languages, JavaScript and Swift
+excepted. It is listed as unresolved, and it can be something harmless. Hand-rolled elliptic
+curves, ciphers and hashes are invisible.
 
 An EC key by itself does not say whether it signs or agrees. Ratchet guesses from the rest
 of the file and falls back to ECDSA. Both are quantum broken, but the replacements differ.
 The same goes for EC keys and certificates on disk.
 
-C, C#, Rust, Ruby, PHP and Terraform are not covered. Neither are Vue and Svelte files, or
-code inside JavaScript template literals.
+Only Python is really parsed. In C, macros are not expanded, and code disabled by `#if` is
+reported like any other. In Rust, a call that needs type inference to understand is missed.
+Code inside JavaScript template literals is not read. In Terraform and CloudFormation,
+variables and provider defaults are not resolved, so a key with no written algorithm is not
+reported.
+
+PHP's `openssl_sign` takes any kind of key, so it is listed as unresolved.
 
 Names are resolved within one file. A constant imported from another file is unresolved, and
 a key size set elsewhere is not found.
 
-Algorithms outside the registry are not reported, among them BLAKE2, RIPEMD-160, Blowfish,
-Camellia and ElGamal. In configuration, keyword groups such as `HIGH`, and software defaults
+Algorithms outside the registry are not reported, among them Salsa20, Whirlpool, IDEA, CAST5
+and the SM and GOST families. In configuration, keyword groups such as `HIGH`, and software defaults
 that are never written down, are not expanded.
 
 `vendor`, `node_modules`, `testdata`, `build`, `dist`, virtual environments and hidden
 directories are skipped, along with symbolic links. Vendored code is still code you ship,
 so scan it separately if it matters to you.
 
-Password-protected keystores and encrypted keys are listed but not opened. Hardware security
+Encrypted keys and PKCS #12 keystores are listed but not opened. JKS keystores give up their
+certificates without a password, and secret keys inside them stay unread. Hardware security
 modules, cloud key services and anything on the network are out of scope. A complete
 cryptographic inventory needs all of those, which is why the incumbent tools use network
 probes.

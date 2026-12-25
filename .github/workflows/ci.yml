@@ -30,11 +30,18 @@ jobs:
           ref: 55343ba19dee1785acf1ce9191540d5fd7b590db   # tag 1.6
           path: cyclonedx
           sparse-checkout: schema
-      - run: pip install jsonschema
-      - name: Validate CBOMs against the official schema
+      - uses: actions/checkout@v4
+        with:
+          repository: oasis-tcs/sarif-spec
+          ref: d428b42f8d4770c02cad2978d55b17252462eb2b
+          path: sarif
+          sparse-checkout: sarif-2.1/schema
+      - run: pip install jsonschema check-jsonschema
+      - name: Validate output against the official schemas
         run: |
-          python ratchet.py tests/fixtures --cbom fixtures.json
+          python ratchet.py tests/fixtures --cbom fixtures.json --sarif fixtures.sarif
           python tests/validate_schema.py cyclonedx/schema fixtures.json paramiko-cbom.json
+          check-jsonschema --schemafile sarif/sarif-2.1/schema/sarif-schema-2.1.0.json fixtures.sarif
   ratchet:
     runs-on: ubuntu-latest
     steps:

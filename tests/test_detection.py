@@ -35,7 +35,8 @@ class Fixtures(unittest.TestCase):
 
     def test_every_line(self):
         checked = 0
-        for kind in ("python", "go", "java", "js", "config"):
+        for kind in ("python", "go", "java", "js", "config", "c", "csharp", "rust", "ruby", "php", "swift",
+                     "infra"):
             root = os.path.join(FIXTURES, kind)
             scan = ratchet.walk(root)
             self.assertEqual(scan.skipped, [])
@@ -44,7 +45,7 @@ class Fixtures(unittest.TestCase):
                     found = {(f.line, f.label) for f in scan.findings if f.path == name}
                     self.assertEqual(found, expected(os.path.join(root, name)))
                     checked += 1
-        self.assertGreater(checked, 15)
+        self.assertGreater(checked, 29)
 
     def test_keys_and_certificates(self):
         scan = ratchet.walk(os.path.join(FIXTURES, "keys"))
@@ -59,6 +60,7 @@ class Fixtures(unittest.TestCase):
             "x25519.pub": {"X25519"},
             "authorized_keys": {"RSA-3072", "Ed25519"},
             "store.p12": {"UNRESOLVED"},
+            "trust.jks": {"RSA-2048", "ECDSA-P-384"},
         })
         certs = {c.path: c for c in scan.certificates}
         self.assertEqual(certs["rsa.crt"].fields["subjectName"], "C=US, O=Ratchet, CN=rsa.fixture")
@@ -124,6 +126,28 @@ class Regressions(unittest.TestCase):
         self.assertEqual(scan.files, 0)
         self.assertEqual(scan.skipped[0][0], "old.py")
 
+    def test_truncated_keystores_do_not_crash(self):
+        with open(os.path.join(FIXTURES, "keys", "trust.jks"), "rb") as fh:
+            whole = fh.read()
+        for n in range(0, len(whole), 7):
+            ratchet.scan_keystore("x.jks", whole[:n])
+            ratchet.scan_keystore("x.jks", whole[:n] + b"\xff" + whole[n + 1:])
+
+    def test_rust_module_shadows_crate(self):
+        self.assertEqual(self.labels("a.rs", "mod rsa;\nfn f() { rsa::sign(k); }\n"), [])
+        self.assertEqual(self.labels("a.rs", "fn f() { rsa::PrivateKey::new(&mut r, 1024); }\n"), ["RSA-1024"])
+
+    def test_c_declarations_are_not_calls(self):
+        for text in ("RSA *RSA_generate_key(int bits);", "int\nRSA_sign(int t);", "extern int ECDSA_sign(void);"):
+            self.assertEqual(self.labels("a.c", text + "\n"), [], text)
+        for text in ("x = RSA_sign(1);", "return RSA_sign(1);", "#endif\nRSA_sign(1);",
+                     "if (!RSA_sign(1)) f();", "(void)RSA_sign(1);"):
+            self.assertEqual(self.labels("a.c", text + "\n"), ["RSA"], text)
+
+    def test_unrelated_yaml_and_json_are_not_counted(self):
+        self.assertEqual(scan_text("package.json", '{"KeySpec": "RSA_2048"}').files, 0)
+        self.assertEqual(scan_text("a.json", '{"Type": "AWS::KMS::Key", "KeySpec": "RSA_2048"}').files, 1)
+
     def test_exclude(self):
         scan = ratchet.walk(FIXTURES, ["keys", "js/*", "*.java"])
         self.assertFalse([f.path for f in scan.findings
@@ -141,10 +165,10 @@ class Registry(unittest.TestCase):
 
     def test_buckets_from_contributing(self):
         by = {s: {k for k, v in ratchet.ALGORITHMS.items() if v["quantum"] == s} for s in ("broken", "safe")}
-        self.assertEqual(by["broken"], {"RSA", "ECDSA", "ECDH", "Ed25519", "Ed448", "X25519", "X448", "DH", "DSA"})
+        self.assertEqual(by["broken"], {"RSA", "ECDSA", "ECDH", "Ed25519", "Ed448", "X25519", "X448", "DH", "DSA", "ElGamal"})
         self.assertEqual(by["safe"], {"ML-KEM", "ML-DSA", "SLH-DSA"})
         weak = {k for k, v in ratchet.ALGORITHMS.items() if v["classical"] == "broken" and "protocol" not in v}
-        self.assertEqual(weak, {"MD5", "SHA-1", "DES", "3DES", "RC4"})
+        self.assertEqual(weak, {"MD5", "SHA-1", "DES", "3DES", "RC4", "MD2", "MD4", "Blowfish", "RC2"})
 
 
 if __name__ == "__main__":

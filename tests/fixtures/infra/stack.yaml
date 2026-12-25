@@ -1,0 +1,15 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Resources:
+  Key:
+    Type: AWS::KMS::Key
+    Properties:
+      KeySpec: ECC_NIST_P256 # expect: ECDSA-P-256
+  Cert:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      KeyAlgorithm: RSA_2048 # expect: RSA-2048
+  Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      MinimumProtocolVersion: TLSv1.1_2016 # expect: TLSv1.1
+      # KeySpec: RSA_4096

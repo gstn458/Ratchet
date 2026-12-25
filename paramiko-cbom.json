@@ -2,16 +2,16 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.6",
-  "serialNumber": "urn:uuid:f0e4fe8e-ff0e-446e-a5e1-26a0c06916cb",
+  "serialNumber": "urn:uuid:7bf66647-32f5-4693-83f4-8e285019b0a2",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-24T10:27:53.406013+00:00",
+    "timestamp": "2026-12-25T05:51:43.589168+00:00",
     "tools": {
       "components": [
         {
           "type": "application",
           "name": "ratchet",
-          "version": "0.2.0"
+          "version": "0.3.0"
         }
       ]
     },
@@ -47,8 +47,7 @@
             "decrypt"
           ],
           "nistQuantumSecurityLevel": 0
-        },
-        "oid": "1.2.840.113549.3.7"
+        }
       },
       "evidence": {
         "occurrences": [
@@ -89,7 +88,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "NIST SP 800-131A Rev. 2; SP 800-67 Rev. 2 (withdrawn)"
+          "value": "NIST SP 800-131A Rev. 2; SP 800-67 Rev. 2 (withdrawn 1 January 2024)"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -119,8 +118,7 @@
             "encrypt",
             "decrypt"
           ]
-        },
-        "oid": "2.16.840.1.101.3.4.1"
+        }
       },
       "evidence": {
         "occurrences": [
@@ -146,7 +144,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 197; NIST PQC evaluation criteria section 4.A.5"
+          "value": "FIPS 197; NIST PQC call for proposals, security strength categories"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -224,7 +222,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547 (ipd) table 4"
+          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -282,7 +280,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547 (ipd) table 4"
+          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -340,7 +338,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547 (ipd) table 4"
+          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -398,7 +396,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547 (ipd) table 4"
+          "value": "NIST SP 800-56A Rev. 3; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -430,8 +428,7 @@
             "verify"
           ],
           "nistQuantumSecurityLevel": 0
-        },
-        "oid": "1.2.840.10045.4"
+        }
       },
       "evidence": {
         "occurrences": [
@@ -487,7 +484,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 186-5; NIST IR 8547 (ipd) table 2"
+          "value": "FIPS 186-5; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -519,8 +516,7 @@
             "verify"
           ],
           "nistQuantumSecurityLevel": 0
-        },
-        "oid": "1.2.840.10045.4"
+        }
       },
       "evidence": {
         "occurrences": [
@@ -546,7 +542,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 186-5; NIST IR 8547 (ipd) table 2"
+          "value": "FIPS 186-5; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -620,7 +616,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 186-5; RFC 8032; NIST IR 8547 (ipd) table 2"
+          "value": "FIPS 186-5; RFC 8032; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -908,7 +904,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 186-5; RFC 8017; NIST IR 8547 (ipd) table 2 and 4"
+          "value": "FIPS 186-5; RFC 8017; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1102,7 +1098,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 180-4; NIST PQC evaluation criteria section 4.A.5"
+          "value": "FIPS 180-4; NIST PQC call for proposals, security strength categories"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1164,7 +1160,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "FIPS 180-4; NIST PQC evaluation criteria section 4.A.5"
+          "value": "FIPS 180-4; NIST PQC call for proposals, security strength categories"
         },
         {
           "name": "ratchet:recommended_replacement",
@@ -1433,7 +1429,7 @@
         },
         {
           "name": "ratchet:source",
-          "value": "RFC 7748"
+          "value": "RFC 7748; NIST IR 8547"
         },
         {
           "name": "ratchet:recommended_replacement",

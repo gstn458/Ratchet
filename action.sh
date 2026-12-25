@@ -14,6 +14,7 @@ while IFS= read -r glob; do
 done <<< "${EXCLUDE:-}"
 
 args=("--cbom=$CBOM" "--markdown=$work/summary.md")
+if [ -n "${SARIF:-}" ]; then args+=("--sarif=$SARIF"); fi
 if [ "$FAIL_ON" = any ]; then args+=(--fail-on-vulnerable); fi
 
 if [ -n "${BASE_SHA:-}" ]; then
