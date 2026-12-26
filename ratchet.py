@@ -26,6 +26,7 @@ import bisect
 import difflib
 import fnmatch
 import functools
+import itertools
 import json
 import os
 import re
@@ -34,6 +35,7 @@ import sys
 import uuid
 import warnings
 from collections import Counter, defaultdict
+from concurrent.futures import BrokenExecutor
 from datetime import datetime, timezone
 from urllib.parse import quote
 
@@ -437,6 +439,61 @@ ALGORITHMS = {
         "why": "64-bit blocks. Sweet32 birthday attacks, the same as 3DES.",
         "source": "RFC 3058; Bhargavan and Leurent, ACM CCS 2016 (Sweet32)",
     },
+    "SHA-512/256": {
+        "primitive": "hash",
+        "quantum": "reduced",
+        "classical": "ok",
+        "oid": "2.16.840.1.101.3.4.2.6",
+        "functions": ["digest"],
+        "replacement": "no action needed",
+        "why": "Grover gives a quadratic speedup only. Still acceptable.",
+        "source": "FIPS 180-4; NIST IR 8547 table 8",
+    },
+    "Streebog": {
+        "primitive": "hash",
+        "quantum": "reduced",
+        "classical": "ok",
+        "functions": ["digest"],
+        "replacement": "no action needed",
+        "why": "GOST R 34.11-2012. Grover gives a quadratic speedup only. Not a NIST algorithm.",
+        "source": "RFC 6986",
+    },
+    "SEED": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "ok",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "AES-256-GCM where the rules allow it",
+        "why": "Grover halves effective key length, and SEED has no key longer than 128 bits. Not a NIST algorithm.",
+        "source": "RFC 4269",
+    },
+    "ARIA": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "ok",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "use the 256-bit key size",
+        "why": "Grover halves effective key length. Not a NIST algorithm.",
+        "source": "RFC 5794",
+    },
+    "Kuznyechik": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "ok",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "no action needed",
+        "why": "Grover halves effective key length. The key is 256 bits. Not a NIST algorithm.",
+        "source": "RFC 7801",
+    },
+    "Magma": {
+        "primitive": "block-cipher",
+        "quantum": "reduced",
+        "classical": "broken",
+        "functions": ["encrypt", "decrypt"],
+        "replacement": "Kuznyechik (GOST R 34.12-2015) or AES-256-GCM",
+        "why": "64-bit blocks. Sweet32 birthday attacks, the same as 3DES. Covers GOST 28147-89.",
+        "source": "RFC 8891; RFC 5830; Bhargavan and Leurent, ACM CCS 2016 (Sweet32)",
+    },
     "Salsa20": {
         "primitive": "stream-cipher",
         "quantum": "reduced",
@@ -551,7 +608,7 @@ PARAM_OIDS = {
 # this is the collision column, which is the lower one. Anything not listed is left out of the CBOM rather than guessed.
 NIST_CATEGORY = {
     "AES-128": 1, "AES-192": 3, "AES-256": 5,
-    "SHA-256": 2, "SHA-384": 4, "SHA-512": 5, "SHA-3-256": 2, "SHA-3-384": 4, "SHA-3-512": 5,
+    "SHA-256": 2, "SHA-384": 4, "SHA-512": 5, "SHA-512/256": 2, "SHA-3-256": 2, "SHA-3-384": 4, "SHA-3-512": 5,
     "ML-KEM-512": 1, "ML-KEM-768": 3, "ML-KEM-1024": 5,
     "ML-DSA-44": 2, "ML-DSA-65": 3, "ML-DSA-87": 5,
     **{f"SLH-DSA-{h}-{b}{v}": c for h in ("SHA2", "SHAKE") for b, c in ((128, 1), (192, 3), (256, 5))
@@ -586,7 +643,8 @@ class Finding:
         self.kind = kind
         self.note = note
         self.triage = None
-        self.accepted = None    # the reason given in a "ratchet: accept" comment
+        self.accepted = None    # the reason given in a "ratchet: accept" comment or .ratchetignore
+        self.accepted_by = None     # .ratchetignore, when that is where the reason is
 
     @property
     def label(self):
@@ -671,14 +729,17 @@ def ec_role(text):
 
 
 def hash_alg(s):
-    key = re.sub(r"[-_ ]", "", s).lower()
+    key = re.sub(r"[-_/ ]", "", s).lower()
     plain = {"md5": "MD5", "sha1": "SHA-1", "sha": "SHA-1", "sha224": "SHA-224",
              "sha256": "SHA-256", "sha384": "SHA-384", "sha512": "SHA-512",
              "sha2224": "SHA-224", "sha2256": "SHA-256", "sha2384": "SHA-384", "sha2512": "SHA-512",
-             "md2": "MD2", "md4": "MD4", "sm3": "SM3", "ripemd160": "RIPEMD-160", "rmd160": "RIPEMD-160",
+             "md2": "MD2", "md4": "MD4", "sm3": "SM3", "sha512256": "SHA-512/256", "ripemd160": "RIPEMD-160", "rmd160": "RIPEMD-160",
              "blake2b": "BLAKE2", "blake2s": "BLAKE2", "blake2b512": "BLAKE2", "blake2s256": "BLAKE2"}
     if key in plain:
         return [(plain[key], None)]
+    m = re.fullmatch(r"(?:mdgost12|streebog|gost3411(?:2012)?)(256|512)", key)
+    if m:
+        return [("Streebog", m.group(1))]
     m = re.fullmatch(r"sha3(224|256|384|512)", key)
     return [("SHA-3", m.group(1))] if m else []
 
@@ -711,8 +772,11 @@ def cipher_alg(s):
     m = re.match(r"(sm4|cast5|cast(?=-cbc|$)|idea|x?salsa20)(?![a-z])", low)
     if m:
         return [({"sm4": "SM4", "idea": "IDEA"}.get(m.group(1)) or ("CAST5" if "cast" in m.group(1) else "Salsa20"), None)]
-    m = re.match(r"camellia[-_]?(128|192|256)?", low)
-    return [("Camellia", m.group(1))] if m else []
+    m = re.match(r"(seed(?=[-_/]|$)|kuznyechik|grasshopper|magma|gost89|gost28147)", low)
+    if m:
+        return [({"seed": "SEED", "kuznyechik": "Kuznyechik", "grasshopper": "Kuznyechik"}.get(m.group(1), "Magma"), None)]
+    m = re.match(r"(camellia|aria)[-_]?(128|192|256)?(?![a-z])", low)
+    return [("ARIA" if m.group(1) == "aria" else "Camellia", m.group(2))] if m else []
 
 
 def pq_alg(s):
@@ -812,8 +876,11 @@ def suite_alg(s):
         cipher = [("ChaCha20", None)]
     elif "SM4" in tokens:
         cipher = [("SM4", None)]
-    elif "CAMELLIA" in name:
-        cipher = cipher_alg(name[name.index("CAMELLIA"):])
+    elif "SEED" in tokens:
+        cipher = [("SEED", None)]
+    else:
+        m = re.search(r"CAMELLIA|ARIA", name)
+        cipher = cipher_alg(name[m.start():]) if m else []
     # Selectors that name a key exchange or a certificate type: kRSA, aECDSA, kDHE.
     alias = {"KRSA": "RSA", "ARSA": "RSA", "KECDHE": "ECDH", "AECDSA": "ECDSA", "KDHE": "DH", "ADSS": "DSA"}
     out += [(alias[t], None) for t in tokens if t in alias]
@@ -940,6 +1007,7 @@ PY_MODULES = {
     _PYCA + "ciphers.algorithms.SM4": "SM4",
     _PYCA + "ciphers.algorithms.CAST5": "CAST5",
     _PYCA + "ciphers.algorithms.IDEA": "IDEA",
+    _PYCA + "ciphers.algorithms.SEED": "SEED",
     _PYCA + "ciphers.aead.AESGCM": "AES",
     _PYCA + "ciphers.aead.AESGCMSIV": "AES",
     _PYCA + "ciphers.aead.AESCCM": "AES",
@@ -1146,8 +1214,7 @@ class PyVisitor(ast.NodeVisitor):
             base = os.path.join(here, *module.split(".")) if module else here
             for candidate in (base + ".py", os.path.join(base, "__init__.py")):
                 # A symbolic link must not lead out of the scanned tree.
-                inside = os.path.realpath(candidate).startswith(os.path.realpath(root).rstrip(os.sep) + os.sep)
-                if inside and os.path.isfile(candidate):
+                if os.path.isfile(candidate) and inside(candidate, root):
                     stat = os.stat(candidate)
                     return py_module_constants(candidate, stat.st_mtime_ns, stat.st_size).get(name)
             if level or here == root:
@@ -1199,7 +1266,22 @@ class PyVisitor(ast.NodeVisitor):
                       note="modular exponentiation: possible hand-rolled Diffie-Hellman or RSA")
         self.generic_visit(node)
 
+    def _command(self, node):
+        """subprocess.run(["openssl", "genrsa", "2048"]) and os.system("openssl genrsa 2048")."""
+        arg = self._arg(node, 0, "args", "cmd", "command")
+        if isinstance(arg, (ast.List, ast.Tuple)):
+            words = [str(v) if isinstance(v, (str, int)) else None for v in map(self._value, arg.elts)]
+        else:
+            words = [self._value(arg)]
+            if not isinstance(words[0], str):
+                return
+        for algo, params in program_command(words):
+            self._add(algo, node, params)
+
     def _known_call(self, name, node):
+        if re.fullmatch(r"subprocess\.(?:run|call|check_call|check_output|Popen|getoutput|getstatusoutput)"
+                        r"|os\.(?:system|popen)", name):
+            return self._command(node)
         if name == "hashlib.new":
             given = self._value(self._arg(node, 0, "name"))
             return self._add_named(hash_alg(given) if isinstance(given, str) else [],
@@ -1385,6 +1467,70 @@ def open_templates(text):
     return text if in_template or stack else "".join(out)
 
 
+def disabled(code):
+    """Ranges that `#if 0` turns off, at most 200 of them."""
+    ranges, depth, start = [], 0, None
+    for m in re.finditer(r"^[ \t]*#[ \t]*(if\w*|elif|else|endif)\b[ \t]*([^\n]*)", code, re.M):
+        word = m.group(1)
+        if start is None:
+            if word == "if" and m.group(2).strip() == "0":
+                start, depth = m.end(), 0
+        elif word.startswith("if"):
+            depth += 1
+        elif depth:
+            depth -= word == "endif"
+        else:
+            ranges.append((start, m.start()))
+            start = None
+    return ranges[:200]
+
+
+@functools.lru_cache(maxsize=512)
+def file_constants(path, language, mtime, size):
+    """(numbers, strings) declared constant in another file."""
+    if size > MAX_FILE_BYTES:
+        return {}, {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            src = Source(path, fh.read(), language)
+    except OSError:
+        return {}, {}
+    if language != "c":
+        return src.numbers, src.constants
+    # A header's variables may be redefined. Its macros reach whoever includes it.
+    macros = set(re.findall(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", src.bare, re.M))
+    return ({k: v for k, v in src.numbers.items() if k in macros},
+            {k: v for k, v in src.constants.items() if k in macros})
+
+
+def listing(directory):
+    try:
+        return sorted(os.listdir(directory))[:500]
+    except OSError:
+        return []
+
+
+@functools.lru_cache(maxsize=1024)
+def go_module(directory, root):
+    """(directory of go.mod, module path) for a directory inside root."""
+    while inside(directory, root):
+        try:
+            with open(os.path.join(directory, "go.mod"), encoding="utf-8", errors="replace") as fh:
+                m = re.search(r"^module[ \t]+\"?([^\s\"]+)", fh.read(MAX_FILE_BYTES), re.M)
+            return (directory, m.group(1)) if m else None
+        except OSError:
+            if os.path.dirname(directory) == directory:
+                return None
+            directory = os.path.dirname(directory)
+    return None
+
+
+def inside(path, root):
+    """Whether path is root or under it, once symbolic links are followed."""
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 class Source:
     """Source text with comments blanked, and again with string contents blanked too.
 
@@ -1409,6 +1555,12 @@ class Source:
         self.bare = LEXERS[language].sub(bare, text)
         self.strings = [(m.start("s"), m.group("s")[1:-1])
                         for m in LEXERS[language].finditer(text) if m.group("s")]
+        if language == "c" and "#" in self.bare:
+            for start, end in disabled(self.bare):
+                blank = _blank(self.bare[start:end])
+                self.code = self.code[:start] + blank + self.code[end:]
+                self.bare = self.bare[:start] + blank + self.bare[end:]
+                self.strings = [s for s in self.strings if not start <= s[0] < end]
         self.newlines = [m.start() for m in re.finditer(r"\n", text)]
         self.constants = {}
         dropped = set()
@@ -1420,6 +1572,8 @@ class Source:
         for name in dropped:
             del self.constants[name]
         self.numbers = self._numbers(language)
+        self.language = language
+        self.looked_up = {}
 
     def _numbers(self, language):
         """{name: digits} for constants holding a number, unless two of them disagree."""
@@ -1441,12 +1595,111 @@ class Source:
             for m in re.finditer(r"^[ \t]*([A-Z][A-Z0-9_]*)\s*=\s*(\d+)\s*;?[ \t]*$", self.bare, re.M):
                 found[m.group(1)].add(m.group(2))
         # A name that is also assigned some other way is a variable, not a constant.
-        return {name: values.pop() for name, values in found.items() if len(values) == 1
-                and len(re.findall(rf"(?<![\w.]){re.escape(name)}\s*:?=(?!=)", self.bare)) <= 1}
+        assigned = Counter(re.findall(r"(?<![\w.])(\w+)\s*:?=(?!=)", self.bare)) if found else {}
+        return {name: values.pop() for name, values in found.items() if len(values) == 1 and assigned[name] <= 1}
+
+    root = None     # the scanned directory, set by scan_file. Other files are only read under it.
 
     def argument(self, begin, end):
         text = self.code[begin:end].strip()
-        return self.numbers.get(re.sub(r"^(?:self|this|Self)(?:\.|::)|^\((?:size_t|int|unsigned)\)\s*", "", text), text)
+        name = re.sub(r"^(?:self|this|Self)(?:\.|::)|^\((?:size_t|int|unsigned)\)\s*", "", text)
+        return self.numbers.get(name) or self.elsewhere(name, 0) or text
+
+    def elsewhere(self, name, kind):
+        """The number (kind 0) or string (kind 1) that another file of the scanned tree gives a constant."""
+        if not self.root or not re.fullmatch(r"[A-Za-z_]\w*(?:(?:\.|::)[A-Za-z_]\w*){0,6}", name):
+            return None
+        if (name, kind) not in self.looked_up:
+            # Each lookup reads this file's imports, so a hostile file gets a limited number.
+            self.looked_up[name, kind] = self._look_up(name, kind) if len(self.looked_up) < 100 else None
+        return self.looked_up[name, kind]
+
+    def _look_up(self, name, kind):
+        found = set()
+        for path, constant in self._declared_in(name):
+            if os.path.isfile(path) and inside(path, self.root) and not os.path.samefile(path, self.path):
+                stat = os.stat(path)
+                found.add(file_constants(path, self.language, stat.st_mtime_ns, stat.st_size)[kind].get(constant))
+        found.discard(None)
+        return found.pop() if len(found) == 1 else None
+
+    @functools.cached_property
+    def js_bindings(self):
+        """{local name: (relative module, exported name, or None for the whole module)}"""
+        names = r"(?:\*\s*as\s+)?([\w$]+)|\{([^{}]{0,2000})\}"
+        bindings = {}
+        for m in re.finditer(rf"\bimport\s+(?:{names})\s*from\s*[\"'](\.[^\"'\n]*)[\"']"
+                             rf"|\b(?:const|let|var)\s+(?:{names})\s*=\s*require\s*\(\s*[\"'](\.[^\"'\n]*)[\"']", self.code):
+            whole, some, module = m.group(1) or m.group(4), m.group(2) or m.group(5), m.group(3) or m.group(6)
+            if whole:
+                bindings[whole] = module, None
+            for exported, local in re.findall(r"([\w$]+)(?:\s*(?::|\bas\b)\s*([\w$]+))?", some or ""):
+                bindings[local or exported] = module, exported
+        return bindings
+
+    def _declared_in(self, name):
+        """(path, constant) for each file that could define name, going by this file's imports."""
+        here = os.path.dirname(os.path.abspath(self.path))
+        parts = re.split(r"\.|::", name)
+        last = re.escape(parts[-1])
+        if self.language == "c" and len(parts) == 1:
+            for m in itertools.islice(re.finditer(r"^[ \t]*#[ \t]*include[ \t]+\"([^\"\n]+)\"", self.code, re.M), 100):
+                for base in (here, self.root, os.path.join(self.root, "include"), os.path.join(self.root, "src")):
+                    yield os.path.join(base, m.group(1)), name
+        elif self.language == "go":
+            directory = here
+            if len(parts) == 2:
+                package = next((p for alias, p, _ in go_packages(self)
+                                if (alias or p.rsplit("/", 1)[-1]) == parts[0]), None)
+                module = go_module(here, os.path.abspath(self.root)) if package else None
+                if not module or not (package + "/").startswith(module[1] + "/"):
+                    return
+                directory = os.path.join(module[0], *package[len(module[1]):].split("/"))
+            elif len(parts) > 2 or re.search(rf"(?<![\w.]){last}(?:\s*,\s*\w+)*(?:[ \t]+[\w*\[]|\s*:?=(?!=))", self.bare):
+                return      # a parameter or variable of the same name
+            for file in listing(directory):
+                if file.endswith(".go") and (len(parts) == 1 or not file.endswith("_test.go")):
+                    yield os.path.join(directory, file), parts[-1]
+        elif self.language in ("java", "cs"):
+            extension = os.path.splitext(self.path)[1]
+            if len(parts) >= 2:
+                owner = parts[-2]
+                m = re.search(rf"\bimport\s+([\w.]+)\.{re.escape(owner)}\s*(?:;|$)", self.bare, re.M)
+            else:
+                m = re.search(rf"\bimport\s+static\s+([\w.]+)\.(\w+)\.(?:{last}|\*)\s*;", self.bare)
+                if not m:
+                    return
+                owner = m.group(2)
+            yield os.path.join(here, owner + extension), parts[-1]
+            package = re.search(r"^\s*package\s+([\w.]+)", self.bare, re.M)
+            if m and package:
+                steps = package.group(1).split(".")
+                if here.split(os.sep)[-len(steps):] == steps:
+                    top = os.sep.join(here.split(os.sep)[:-len(steps)])
+                    yield os.path.join(top, *m.group(1).split("."), owner + extension), parts[-1]
+        elif self.language == "js" and len(parts) <= 2:
+            module, constant = self.js_bindings.get(parts[0], (None, None))
+            if module and (constant is None) == (len(parts) == 2):
+                target = os.path.normpath(os.path.join(here, module))
+                stem = re.sub(r"\.[cm]?js$", "", target)
+                for path in [target] + [stem + e for e in (".js", ".ts", ".mjs", ".cjs", ".mts", ".tsx", ".jsx")] + [
+                        os.path.join(target, "index" + e) for e in (".js", ".ts")]:
+                    yield path, constant or parts[-1]
+        elif self.language == "rust":
+            use = re.search(rf"\buse\s+(crate|super|self)((?:::\w+)*)::(?:{re.escape(parts[0])}\s*;"
+                            rf"|\{{[^}}]*?\b{re.escape(parts[0])}\s*[,}}])", self.bare)
+            path = ([use.group(1)] + [p for p in use.group(2).split("::") if p] + parts) if use else parts
+            if path[0] != "crate" or len(path) < 3:
+                return
+            while inside(here, self.root):
+                if os.path.isfile(os.path.join(here, "lib.rs")) or os.path.isfile(os.path.join(here, "main.rs")):
+                    base = os.path.join(here, *path[1:-1])
+                    yield base + ".rs", path[-1]
+                    yield os.path.join(base, "mod.rs"), path[-1]
+                    return
+                if os.path.dirname(here) == here:
+                    return
+                here = os.path.dirname(here)
 
     def line(self, offset):
         return bisect.bisect_left(self.newlines, offset) + 1
@@ -1497,7 +1750,7 @@ class Source:
         m = re.fullmatch(r"([\"'`])((?:(?!\1).)*)\1", arg)
         if m and not (m.group(1) == "`" and "${" in arg):
             return m.group(2)
-        return self.constants.get(arg)
+        return self.constants.get(arg) or self.elsewhere(arg, 1)
 
     def scan_literals(self):
         for offset, value in self.strings:
@@ -1683,6 +1936,7 @@ def scan_go(path, text):
                 if len(args) == 3 and args[2] != "nil":
                     src.add("UNRESOLVED", m.start(), kind="unresolved", note=MODEXP_NOTE)
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -1725,6 +1979,11 @@ BC_CLASSES = [
     (r"SM4Engine", "SM4"),
     (r"CAST5Engine", "CAST5"),
     (r"IDEAEngine", "IDEA"),
+    (r"SEEDEngine", "SEED"),
+    (r"ARIAEngine", "ARIA"),
+    (r"GOST28147Engine", "Magma"),
+    (r"GOST3412_2015Engine", "Kuznyechik"),
+    (r"GOST3411_2012\w*Digest", "Streebog"),
     (r"X?Salsa20Engine", "Salsa20"),
     (r"ECGOST3410\w*Signer", "GOST-34.10"),
     (r"(?:LMS|HSS)(?:Signer|KeyPairGenerator)", "LMS"),
@@ -1791,6 +2050,7 @@ def scan_java(path, text):
                 src.add(role if algo == "EC" else algo, m.start())
     modexp(src, r"\.modPow\s*\(")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -1971,6 +2231,7 @@ def scan_js(path, text):
         if module in JS_MODULES and not (module in constructed and re.search(constructed[module], src.bare)):
             src.add(JS_MODULES[module], offset, kind="import")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2078,7 +2339,7 @@ C_CALLS = [
 _C_CANDIDATE = re.compile(r"(?<![\w.>:])(?=(?:RSA|EC|DSA|DH|X25519|ED25519|AES|DES|RC4|BF|mbedtls|wc|crypto|EVP|HMAC"
                           r"|HKDF|PKCS5|CC|MD|SHA|RIPEMD|SSL|TLS)\w*\s*\()")
 _C_DIGEST = r"MD2|MD4|MD5|SHA1|SHA224|SHA256|SHA384|SHA512|RIPEMD160"
-_C_EVP = r"EVP_((?:md\d|sha\d|ripemd|rmd|blake2|aes_|des_|rc4|rc2_|bf_|camellia_|chacha20|sm3|sm4_|cast5_|idea_)\w*)"
+_C_EVP = r"EVP_((?:md\d|sha\d|ripemd|rmd|blake2|aes_|des_|rc4|rc2_|bf_|camellia_|chacha20|sm3|sm4_|cast5_|idea_|seed_|aria_)\w*)"
 _C_HMAC = r"HMAC|HMAC_Init(?:_ex)?|PKCS5_PBKDF2_HMAC|HKDF|EVP_PKEY_CTX_set_hkdf_md"
 _C_NID = r"(?:NID_|MBEDTLS_ECP_DP_|ECC_)(X9_62_prime\w+|sm2|sec[pt]\d+[rk]1|SEC[PT]\d+[RK]1|brainpoolP\w+|BP\d+R1|CURVE25519)\b"
 
@@ -2175,6 +2436,7 @@ def scan_c(path, text):
     apple_keys(src, role)
     modexp(src, r"(?<![\w.>:])(?:BN_mod_exp(?:_mont)?(?:_consttime)?|mbedtls_mpi_exp_mod|mpz_powm(?:_sec)?)\s*\(")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2209,6 +2471,7 @@ def scan_swift(path, text):
         src.add_all(hash_alg(m.group(1)), m.start())
     apple_keys(src, role)
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2271,6 +2534,7 @@ def scan_csharp(path, text):
                 src.add(role if algo == "EC" else algo, m.start())
     modexp(src, r"\bBigInteger\.ModPow\s*\(|\.ModPow\s*\(")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2440,6 +2704,7 @@ def scan_rust(path, text):
             found.add(full[0])
     modexp(src, r"\.modpow\s*\(")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2509,6 +2774,7 @@ def scan_ruby(path, text):
                 m.start()) if m.group(1) != "SimpleBox" else None
     modexp(src, r"\.mod_exp\b")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2572,6 +2838,7 @@ def scan_php(path, text):
                 src.add(m.group(1), m.start(), digits(args[0]) if args else None)
     modexp(src, _PHP + r"(?:gmp_powm|bcpowmod)\s*\(")
     src.scan_literals()
+    scan_commands(src)
     return src.findings
 
 
@@ -2973,10 +3240,11 @@ def scan_config(path, text):
 # Commands in shell scripts, Dockerfiles, Makefiles and CI definitions
 # ---------------------------------------------------------------------------
 
+_TOOLS = re.compile(r"openssl|ssh-keygen|keytool|certbot|md5sum|sha(?:1|224|256|384|512)?sum|shasum")
 _COMMAND = re.compile(
     r"(?:^|[;&|(`{]|\b(?:then|do|else|elif|if|while|sudo|exec|time|RUN|CMD)[ \t]|-c[ \t]+[\"']|:[ \t]*[\"']?|^[ \t]*-[ \t])"
     r"[ \t]*(?:!\s*)?(?:\w+=[^\s;&|]*[ \t]+)*[@-]?(?:/[\w./-]*/)?"
-    r"(openssl|ssh-keygen|keytool|certbot|md5sum|sha(?:1|224|256|384|512)?sum|shasum)(?![\w./=-])([^;&|\n)`]*)", re.M)
+    rf"({_TOOLS.pattern})" r"(?![\w./=-])([^;&|\n)`]*)", re.M)
 
 
 def openssl_command(words):
@@ -3059,13 +3327,14 @@ def command_findings(path, text):
     assigned = defaultdict(set)
     for m in re.finditer(r"^[ \t]*(?:(?:export|readonly|local|ARG|ENV)[ \t]+)?(\w+)[ \t]*[:?]?=[ \t]*[\"']?([\w.:-]*)", joined, re.M):
         assigned[m.group(1)].add(m.group(2))
+    times_set = Counter(a or b for a, b in re.findall(
+        r"(?<![\w$-])(\w+)[ \t]*[:?+]?=(?!=)|\b(?:for|read(?:[ \t]+-\w+)*)[ \t]+(\w+)", joined))
     findings = []
 
     def value(m):
         name = m.group(1)
         # Set once, to one literal. An option or a loop that also sets it makes it unknown.
-        if len(assigned.get(name, ())) != 1 or len(re.findall(
-                rf"(?<![\w$-]){name}[ \t]*[:?+]?=(?!=)|\b(?:for|read(?:[ \t]+-\w+)*)[ \t]+{name}\b", joined)) != 1:
+        if len(assigned.get(name, ())) != 1 or times_set[name] != 1:
             return m.group(0)
         return next(iter(assigned[name]))
 
@@ -3076,6 +3345,37 @@ def command_findings(path, text):
         for algo, params in command_algorithms(m.group(1), [w for w in words if w]):
             findings.append(Finding(algo, path, line, raw[line - 1], params, "call"))
     return findings
+
+
+def program_command(words):
+    """What a program runs, given its argument list. None stands for a word chosen at run time."""
+    words = [w if isinstance(w, str) else "$" for w in words]
+    if not words:
+        return []
+    if len(words) == 1 or os.path.basename(words[0]) in ("sh", "bash", "zsh") and "-c" in words:
+        return [(f.algorithm, f.params) for f in command_findings("", words[-1])]
+    tool = os.path.basename(words[0])
+    return command_algorithms(tool, words[1:]) if _TOOLS.fullmatch(tool) else []
+
+
+_RUNNERS = (r"\b(?:exec|execSync|execFile|execFileSync|spawn|spawnSync|system|shell_exec|passthru|popen|proc_open"
+            r"|Command|CommandContext|Command::new|ProcessBuilder|capture[23]e?)")
+
+
+def scan_commands(src):
+    if not re.search(rf"[\"'`/ ](?:{_TOOLS.pattern})[\"'` ]", src.code):
+        return
+    for m, args in src.calls(_RUNNERS):
+        text = ", ".join(args)
+        chain = re.compile(r"\s*\.args?\s*\(").match(src.bare, m.end() + sum(map(len, args)) + 1) if args else None
+        while chain:        # Rust's Command::new("openssl").arg("genrsa").arg("2048")
+            more = src.arguments(chain.end())
+            text += ", " + ", ".join(more)
+            close = src.bare.find(")", chain.end() + sum(map(len, more)))
+            chain = re.compile(r"\s*\.args?\s*\(").match(src.bare, close + 1) if close >= 0 else None
+        words = [w.group(2) if w.group(1) else w.group(0)
+                 for w in re.finditer(r"([\"'`])((?:\\.|(?!\1).)*)\1|\b\d+\b", text)]
+        src.add_all(program_command(words), m.start())
 
 
 def scan_shell(path, text):
@@ -3119,11 +3419,8 @@ _TLS_ATTRIBUTE = re.compile(r"(?:min(?:imum)?_(?:tls|protocol)(?:_version)?|tls_
 
 def terraform_values(directory):
     """{var.x or local.x: value} from variable defaults and locals. Terraform reads a whole directory."""
-    values = {}
-    try:
-        names = sorted(n for n in os.listdir(directory) if n.endswith((".tf", ".tofu")))[:200]
-    except OSError:
-        return values
+    values, assigned = {}, {}
+    names = [n for n in listing(directory) if n.endswith((".tf", ".tofu", ".auto.tfvars")) or n == "terraform.tfvars"]
     for name in names:
         path = os.path.join(directory, name)
         try:
@@ -3134,6 +3431,12 @@ def terraform_values(directory):
         except OSError:
             continue
         simple = r"\"?([^\"\n${}]+?)\"?[ \t]*$"
+        if name.endswith(".tfvars"):
+            # Terraform loads these by itself, *.auto.tfvars after terraform.tfvars.
+            found = {"var." + m.group(1): m.group(2)
+                     for m in re.finditer(r"^[ \t]*(\w+)[ \t]*=[ \t]*" + simple, src.code, re.M)}
+            assigned = {**assigned, **found} if name != "terraform.tfvars" else {**found, **assigned}
+            continue
         for m in re.finditer(r"^[ \t]*variable[ \t]+\"(\w+)\"[ \t]*\{([^{}]*)", src.code, re.M):
             default = re.search(r"^[ \t]*default[ \t]*=[ \t]*" + simple, m.group(2), re.M)
             if default:
@@ -3141,7 +3444,7 @@ def terraform_values(directory):
         for block in re.finditer(r"^[ \t]*locals[ \t]*\{([^{}]*)", src.code, re.M):
             for m in re.finditer(r"^[ \t]*(\w+)[ \t]*=[ \t]*" + simple, block.group(1), re.M):
                 values["local." + m.group(1)] = m.group(2)
-    return values
+    return {**values, **assigned}
 
 
 def scan_terraform(path, text):
@@ -3185,6 +3488,22 @@ _CLOUDFORMATION = re.compile(r"AWSTemplateFormatVersion|\bType[\"']?\s*:\s*[\"']
 _CERT_MANAGER = re.compile(r"^[ \t-]*apiVersion:[ \t]*[\"']?cert-manager\.io/", re.M)
 
 
+def resolve_parameters(text):
+    """Put a CloudFormation parameter's default where it is referred to, on the same line."""
+    defaults = {}
+    blocks = itertools.chain(
+        re.finditer(r"^([ \t]+)(\w+):[ \t]*\n((?:\1[ \t]+[^\n]*\n?){1,30})", text, re.M),
+        re.finditer(r"()\"(\w+)\"\s*:\s*\{([^{}]{1,2000})\}", text))
+    for m in blocks:
+        default = re.search(r"\bDefault[\"']?\s*:\s*[\"']?([\w.-]+)", m.group(3))
+        if default and re.search(r"\bType[\"']?\s*:\s*[\"']?(?:String|Number|AWS::SSM)", m.group(3)):
+            defaults[m.group(2)] = default.group(1)
+    if not defaults:
+        return text
+    return re.sub(r"!Ref[ \t]+(\w+)|\{[ \t]*\"?Ref\"?[ \t]*:[ \t]*\"?(\w+)\"?[ \t]*\}",
+                  lambda m: defaults.get(m.group(1) or m.group(2), m.group(0)), text)
+
+
 def scan_structured(path, text):
     """YAML and JSON that describe infrastructure. None when the file is something else."""
     aws, certs = _CLOUDFORMATION.search(text), _CERT_MANAGER.search(text)
@@ -3200,6 +3519,7 @@ def scan_structured(path, text):
         findings.extend(Finding(a, path, n, raw[n - 1], p, "config") for a, p in algs)
 
     if aws:
+        text = resolve_parameters(text)
         for m in re.finditer(r"\b(KeySpec|CustomerMasterKeySpec|KeyAlgorithm|SigningAlgorithm|MinimumProtocolVersion"
                              r"|SecurityPolicy|SslPolicy|MinimumTlsVersion)[\"']?\s*:\s*[\"']?([\w.-]+)", text):
             protocol = re.match(r"Min|S.*Policy", m.group(1))
@@ -3299,6 +3619,7 @@ class Scan:
         self.certificates = []
         self.files = 0
         self.skipped = []       # (path, reason): files that should have been scanned
+        self.rules = []         # from .ratchetignore
 
 
 def is_shell(name):
@@ -3310,6 +3631,7 @@ def scan_file(path, data, root=None):
     """(findings, certificates), or None when this is not a file Ratchet reads."""
     name = os.path.basename(path)
     ext = os.path.splitext(name)[1].lower()
+    Source.root = root
     if ext in (".py", ".pyi"):
         return scan_python(path, data.decode("utf-8-sig", "replace"), root), []
     if is_shell(name):
@@ -3350,52 +3672,139 @@ def is_scannable(name):
             or ext in CONFIG_EXTENSIONS or ext in STRUCTURED_EXTENSIONS or name in KEY_NAMES or name in CONFIG_NAMES)
 
 
-def walk(root, exclude=(), vendored=False):
-    scan = Scan()
+IGNORE_FILE = ".ratchetignore"
 
-    def excluded(rel):
-        rel = rel.replace(os.sep, "/")
-        return any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(rel, g.rstrip("/") + "/*") for g in exclude)
+
+class IgnoreFileError(Exception):
+    pass
+
+
+class Rule:
+    """One line of .ratchetignore. algorithm is None when the rule skips whole files."""
+
+    def __init__(self, glob, reason, algorithm=None):
+        self.glob, self.reason, self.algorithm = glob, reason, algorithm
+        self.matched = 0
+
+    def __str__(self):
+        return f"accept {self.algorithm} {self.glob}" if self.algorithm else f"skip {self.glob}"
+
+
+def matches(path, glob):
+    return fnmatch.fnmatchcase(path, glob) or fnmatch.fnmatchcase(path, glob.rstrip("/") + "/*")
+
+
+def read_ignore_file(root):
+    """The rules in root's .ratchetignore. A line that is not understood is an error, not a rule skipped."""
+    try:
+        with open(os.path.join(root, IGNORE_FILE), encoding="utf-8-sig") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeDecodeError) as e:
+        raise IgnoreFileError(f"{IGNORE_FILE}: {e}") from None
+    labels = {name.lower(): name for name in ALGORITHMS}
+    rules = []
+    for number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        rule, _, reason = line.partition(" -- ")
+        words, reason = rule.split(), reason.strip()
+        if not reason:
+            raise IgnoreFileError(f"{IGNORE_FILE} line {number}: a reason is required, after ' -- '")
+        if len(words) == 2 and words[0] == "skip":
+            rules.append(Rule(words[1], reason))
+        elif len(words) == 3 and words[0] == "accept":
+            algorithm = labels.get(words[1].lower())
+            if not algorithm:
+                raise IgnoreFileError(f"{IGNORE_FILE} line {number}: {words[1]} is not an algorithm Ratchet knows")
+            rules.append(Rule(words[2], reason, algorithm))
+        else:
+            raise IgnoreFileError(f"{IGNORE_FILE} line {number}: expected 'skip GLOB -- reason' "
+                                  "or 'accept ALGORITHM GLOB -- reason'")
+    return rules
+
+
+def scan_path(full, rel, root):
+    """(findings, certificates, None), (None, None, why it was not scanned), or None when it is not for Ratchet."""
+    name = os.path.basename(full)
+    try:
+        if os.path.getsize(full) > MAX_FILE_BYTES:
+            structured = os.path.splitext(name)[1].lower() in STRUCTURED_EXTENSIONS
+            return None if structured else (None, None, "larger than 5 MB")
+        with open(full, "rb") as fh:
+            data = fh.read()
+        result = scan_file(full, data, root)
+        if result is None:
+            return None
+        findings, certs = result
+        mark_accepted(findings, data)
+    except SyntaxError as e:
+        return None, None, f"does not parse as Python 3 (line {e.lineno})"
+    except (ValueError, RecursionError, MemoryError) as e:
+        return None, None, f"could not be parsed: {type(e).__name__}"
+    except OSError as e:
+        return None, None, e.strerror or "unreadable"
+    for item in findings + certs:
+        item.path = rel
+    return findings, certs, None
+
+
+# Below this, starting the workers costs more than they save.
+PARALLEL_FROM = 400
+
+
+def scan_all(paths, root, jobs):
+    """scan_path for every (full, rel), in order."""
+    if jobs > 1 and len(paths) >= PARALLEL_FROM:
+        try:
+            from concurrent.futures import ProcessPoolExecutor      # not there on every platform
+            with ProcessPoolExecutor(jobs) as pool:
+                return list(pool.map(scan_path, *zip(*paths), itertools.repeat(root), chunksize=16))
+        except (OSError, ImportError, BrokenExecutor):
+            pass        # no processes to be had here, or one died: do it the slow way
+    return [scan_path(full, rel, root) for full, rel in paths]
+
+
+def walk(root, exclude=(), vendored=False, jobs=1):
+    scan = Scan()
+    scan.rules = read_ignore_file(root)
 
     def unreadable(error):
         scan.skipped.append((os.path.relpath(error.filename, root), error.strerror or "unreadable"))
 
+    paths = []
     for dirpath, dirnames, filenames in os.walk(root, onerror=unreadable):
         dirnames[:] = sorted(d for d in dirnames if not d.startswith(".")
                              and (d not in SKIP_DIRS or vendored and d in VENDORED_DIRS))
         for name in sorted(filenames):
             full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root)
-            if not is_scannable(name) or excluded(rel) or os.path.islink(full) or not os.path.isfile(full):
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if not is_scannable(name) or any(matches(rel, g) for g in exclude) \
+                    or os.path.islink(full) or not os.path.isfile(full):
                 continue
-            try:
-                if os.path.getsize(full) > MAX_FILE_BYTES:
-                    if os.path.splitext(name)[1].lower() in STRUCTURED_EXTENSIONS:
-                        continue
-                    scan.skipped.append((rel, "larger than 5 MB"))
-                    continue
-                with open(full, "rb") as fh:
-                    data = fh.read()
-                result = scan_file(full, data, root)
-                if result is None:
-                    continue
-                findings, certs = result
-                mark_accepted(findings, data)
-            except SyntaxError as e:
-                scan.skipped.append((rel, f"does not parse as Python 3 (line {e.lineno})"))
-                continue
-            except (ValueError, RecursionError, MemoryError) as e:
-                scan.skipped.append((rel, f"could not be parsed: {type(e).__name__}"))
-                continue
-            except OSError as e:
-                scan.skipped.append((rel, e.strerror or "unreadable"))
-                continue
-            scan.files += 1
-            for item in findings + certs:
-                item.path = rel.replace(os.sep, "/")
-            scan.findings.extend(findings)
-            scan.certificates.extend(certs)
+            rule = next((r for r in scan.rules if not r.algorithm and matches(rel, r.glob)), None)
+            if rule:
+                rule.matched += 1
+            else:
+                paths.append((full, rel))
+    for (_, rel), result in zip(paths, scan_all(paths, root, jobs)):
+        if result is None:
+            continue
+        findings, certs, problem = result
+        if problem:
+            scan.skipped.append((rel, problem))
+            continue
+        scan.files += 1
+        scan.findings.extend(findings)
+        scan.certificates.extend(certs)
     scan.findings = dedupe(scan.findings)
+    for f in scan.findings:
+        rule = next((r for r in scan.rules if r.algorithm == f.algorithm and matches(f.path, r.glob)), None)
+        if rule and not f.accepted:
+            f.accepted, f.accepted_by = rule.reason, IGNORE_FILE
+            rule.matched += 1
     return scan
 
 
@@ -3503,7 +3912,7 @@ def build_cbom(scan, root):
             },
             "properties": [{"name": "ratchet:files_scanned", "value": str(scan.files)}] + [
                 {"name": "ratchet:not_scanned", "value": f"{path}: {reason}"} for path, reason in scan.skipped
-            ],
+            ] + [{"name": "ratchet:ignore_rule", "value": f"{r}: {rule_effect(r)}. {r.reason}"} for r in scan.rules],
         },
         "components": components,
     }
@@ -3544,7 +3953,8 @@ def build_sarif(scan, root):
             }}],
         }
         if f.accepted:
-            result["suppressions"] = [{"kind": "inSource", "justification": f.accepted}]
+            result["suppressions"] = [{"kind": "external" if f.accepted_by else "inSource",
+                                       "justification": f.accepted}]
         results.append(result)
     return {
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
@@ -3576,6 +3986,14 @@ def cbom_counts(bom):
                 path = re.sub(r"#L\d+$", "", occurrence["location"])
                 counts[(component["name"], path)] += 1
     return counts
+
+
+def made_by(bom):
+    """The Ratchet version that wrote a CBOM."""
+    try:
+        return next(t["version"] for t in bom["metadata"]["tools"]["components"] if t["name"] == "ratchet")
+    except (KeyError, TypeError, StopIteration):
+        return "unknown"
 
 
 def compare(baseline, current):
@@ -3852,8 +4270,8 @@ def triage_batch(batch, root, client):
 # Reports
 # ---------------------------------------------------------------------------
 
-def plural(n, word):
-    return f"{n} {word}{'' if n == 1 else 's'}"
+def plural(n, word, many=None):
+    return f"{n} {word if n == 1 else many or word + 's'}"
 
 
 def buckets(findings):
@@ -3871,6 +4289,13 @@ def buckets(findings):
             key = "safe" if spec["quantum"] == "safe" else "review"
         out[key][label] = group
     return out
+
+
+def rule_effect(rule):
+    if not rule.matched:
+        return "matched nothing"
+    return plural(rule.matched, "finding accepted" if rule.algorithm else "file skipped",
+                  "findings accepted" if rule.algorithm else "files skipped")
 
 
 def report(scan, root):
@@ -3917,9 +4342,14 @@ def report(scan, root):
 
     accepted = [f for f in scan.findings if f.accepted]
     if accepted:
-        print("\nACCEPTED             marked in the source, ignored by the gates\n")
+        print("\nACCEPTED             by a person, ignored by the gates\n")
         for f in accepted:
             print(f"  {f.label}  {f.path}:{f.line}   {f.accepted}")
+
+    if scan.rules:
+        print(f"\n{IGNORE_FILE}\n")
+        for r in scan.rules:
+            print(f"  {r}   {rule_effect(r)}   {r.reason}")
 
     if scan.skipped:
         print("\nNOT SCANNED          these files are missing from the inventory\n")
@@ -3967,8 +4397,11 @@ def markdown(scan, comparison=None):
             out.append(f"| {cell(label)} | {title} | {len(group)} | {cell(group[0].spec['replacement'])} |")
     accepted = [f for f in scan.findings if f.accepted]
     if accepted:
-        out += ["", "### Accepted in the source, ignored by the gates", "", "| Algorithm | Where | Reason |", "|---|---|---|"]
+        out += ["", "### Accepted by a person, ignored by the gates", "", "| Algorithm | Where | Reason |", "|---|---|---|"]
         out += [f"| {cell(f.label)} | `{cell(f.path)}:{f.line}` | {cell(f.accepted)} |" for f in accepted]
+    if scan.rules:
+        out += ["", f"### {IGNORE_FILE}", "", "| Rule | Effect | Reason |", "|---|---|---|"]
+        out += [f"| `{cell(str(r))}` | {rule_effect(r)} | {cell(r.reason)} |" for r in scan.rules]
     out += ["", f"{plural(scan.files, 'file')} scanned, {len(scan.skipped)} could not be."]
     return "\n".join(out) + "\n"
 
@@ -3985,6 +4418,9 @@ def parse_args(argv):
                    help="skip paths matching GLOB, relative to the scanned directory (repeatable)")
     p.add_argument("--include-vendored", action="store_true",
                    help="also scan vendor, node_modules and site-packages")
+    p.add_argument("--jobs", type=int, metavar="N", default=len(os.sched_getaffinity(0))
+                   if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1,
+                   help="scan with N processes. The default is one per CPU, and the output does not depend on it")
     out = p.add_argument_group("output")
     out.add_argument("--cbom", metavar="FILE", help="write a CycloneDX 1.6 CBOM to FILE")
     out.add_argument("--json", action="store_true", help="print the CBOM to stdout instead of a report")
@@ -4057,7 +4493,11 @@ def main(argv=None):
         # Scanned code can hold characters this terminal has no way to show.
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="backslashreplace")
-    scan = walk(args.path, args.exclude, args.include_vendored)
+    try:
+        scan = walk(args.path, args.exclude, args.include_vendored, args.jobs)
+    except IgnoreFileError as e:
+        print(e, file=sys.stderr)
+        return 2
     if args.fix:
         return main_fix(args, scan)
     if args.triage:
@@ -4072,6 +4512,9 @@ def main(argv=None):
 
     bom = build_cbom(scan, args.path)
     comparison = compare(baseline, bom) if baseline is not None else None
+    if baseline is not None and made_by(baseline) != VERSION:
+        print(f"warning: the baseline was written by ratchet {made_by(baseline)} and this is {VERSION}. "
+              "Differences may come from the scanner.", file=sys.stderr)
     if args.json:
         print(json.dumps(bom, indent=2))
     else:

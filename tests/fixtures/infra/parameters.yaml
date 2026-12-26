@@ -1,0 +1,16 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Parameters:
+  Spec:
+    Type: String
+    Default: RSA_3072
+  Open:
+    Type: String
+Resources:
+  Key:
+    Type: AWS::KMS::Key
+    Properties:
+      KeySpec: !Ref Spec # expect: RSA-3072
+  Other:
+    Type: AWS::KMS::Key
+    Properties:
+      KeySpec: !Ref Open

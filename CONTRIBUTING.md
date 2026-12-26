@@ -22,7 +22,7 @@ The three buckets are not interchangeable and a PR that blurs them will be rejec
 X25519, finite-field Diffie-Hellman, DSA, ElGamal, SM2, GOST R 34.10.
 
 **Already broken.** Weak today, independent of quantum. MD2, MD4, MD5, SHA-1, DES,
-3DES, RC2, RC4, Blowfish, CAST5, IDEA.
+3DES, RC2, RC4, Blowfish, CAST5, IDEA, Magma.
 These are usually the more urgent finding, and conflating them with the first bucket
 is the most common mistake people make in this space.
 
@@ -55,6 +55,20 @@ request. Recall matters more for the inventory. These are separate code paths wi
 separate thresholds, and a change that improves one at the cost of the other should
 say so explicitly. In the code that line is `Finding.gates`: imports, unresolved
 findings, accepted findings and model suggestions go in the inventory and never fail a build.
+
+## Measuring
+
+`python3 tests/corpus/measure.py --misses` scans 20 pinned public repositories and compares
+the result with 1,262 labelled call sites. CI fails when recall drops below 97%. If a
+label is wrong, correct it in `tests/corpus/labels.json` and say why in the commit message.
+
+## Releasing
+
+1. Set `VERSION` in `ratchet.py` and add a section for it to `CHANGELOG.md`.
+2. Merge, then tag that commit on `main`: `git tag v0.4.0 && git push origin v0.4.0`.
+3. The release workflow checks the tag, runs the tests, builds the packages and drafts a
+   GitHub release. Read the draft and publish it. Listing the Action on the Marketplace is a
+   checkbox on that page.
 
 ## Known limitations
 

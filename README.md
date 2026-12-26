@@ -25,6 +25,9 @@ python3 ratchet.py /path/to/repo --json > cbom.json
 python3 ratchet.py /path/to/repo --exclude tests --exclude '*_test.go'
 ```
 
+Large repositories are scanned with one process per CPU. `--jobs N` changes that, and the
+result is the same either way.
+
 `pip install .` works too, and gives you a `ratchet` command.
 
 ## What it reads
@@ -80,6 +83,21 @@ findings across 8 files, next to the ML-DSA support it already has.
 Neither of these is a criticism of either library. Both are doing exactly what every
 library does today. That is the point.
 
+## How much it finds
+
+The corpus in `tests/corpus` is 1,262 places in 20 public repositories where an algorithm is
+in use. The labels were made with a different scanner and a language model reading the code,
+and have been checked by sampling, not one by one. Ratchet reports 98% of them. Most of what it misses is a
+project's own wrapper around a hash, such as Ansible's `module.sha1(path)`, where it reports
+the wrapper's definition and not each call to it.
+
+```
+python3 tests/corpus/measure.py --misses
+```
+
+That is recall on code the rules have been tuned against, so expect less on code nobody has
+looked at. It does not measure false positives.
+
 ## In continuous integration
 
 Failing on everything is only useful once you have nothing left. Until then, stop the
@@ -126,8 +144,18 @@ line or in a comment on the line above. A reason is required:
 key = rsa.newkeys(1024)  # ratchet: accept test vectors, never deployed
 ```
 
+For whole files, put a `.ratchetignore` in the directory being scanned. Every rule needs a
+reason after ` -- `, and a line that Ratchet does not understand stops the scan:
+
+```
+skip docs/examples/ -- samples shown in the documentation, not shipped
+accept MD5 src/cache/** -- cache keys, never compared against secrets
+```
+
 Accepted findings do not fail a gate. They stay in the CBOM, and the reason is printed in
-the report and in the pull request summary, where a reviewer will see it.
+the report and in the pull request summary, where a reviewer will see it. So is every rule in
+`.ratchetignore`, with the number of files or findings it covered. Globs are the same as for
+`--exclude`, and `*` matches across directories.
 
 ## Remediation
 
@@ -177,13 +205,16 @@ Answers are attached as notes. They do not change what a finding is and no gate 
 Python goes through the standard library `ast` module. Names are resolved through imports
 and aliases, so `from cryptography.hazmat.primitives.asymmetric import ec` followed by
 `ec.generate_private_key(...)` is found, and an unrelated object with an `md5()` method is
-not. Key sizes and curves are read from arguments and from constants, including constants
-imported from another file of the scanned tree.
+not. Key sizes and curves are read from arguments and from constants.
 
 The other languages have no parser here. A small lexer separates code from comments and
 strings, imports decide which rules apply, and argument lists are split properly, so calls
-can span lines. Constants in the same file are followed, C `#define`s among them. Terraform
-variables take their defaults, and locals their values, from the same directory.
+can span lines.
+
+Constants are followed into other files of the scanned tree where the language says which file
+that is: Python, JavaScript, Java and Rust imports, C `#include "..."`, and Go packages.
+Terraform variables take their value from `terraform.tfvars`, `*.auto.tfvars` or their
+default, and CloudFormation parameters from their default.
 
 An import on its own is reported only when no use of it turned up in the same file. It goes
 in the inventory but does not trip a gate, because a type annotation is not a key exchange.
@@ -227,22 +258,24 @@ of the file and falls back to ECDSA. Both are quantum broken, but the replacemen
 The same goes for EC keys and certificates on disk.
 
 Only Python is really parsed. In C, a `#define` that is a plain number or string is
-followed and other macros are not, and code disabled by `#if` is reported like any other. In
-Rust, a call that needs type inference to understand is missed. In Terraform, `.tfvars`
-files, module inputs and provider defaults are not read, so a variable's default is reported
-even where a deployment overrides it. CloudFormation parameters are not resolved.
+followed and other macros are not. `#if 0` is honored and every other condition is taken as
+true. In Rust, a call that needs type inference to understand is missed. In Terraform, module
+inputs, other `.tfvars` files and provider defaults are not read, so a default is reported
+even where a deployment overrides it. The same goes for CloudFormation parameters.
 
-Commands are found where a shell would run them. A command built up in a variable, or
-started from a program with something like `subprocess.run`, is not. A checksum such as
-`sha1sum` is reported even when it only checks a download.
+Commands are found where a shell would run them, and where a program starts one with
+something like `subprocess.run(["openssl", ...])`. A command built up in a variable is not. A
+checksum such as `sha1sum` is reported even when it only checks a download.
 
 PHP's `openssl_sign` takes any kind of key, so it is listed as unresolved.
 
-Outside Python, names are resolved within one file. A constant defined in another file is
-unresolved, and a key size set there is not found.
+In Ruby, PHP and Swift, a constant defined in another file is not followed, so an algorithm it
+names is unresolved and a key size it holds is not found. In C# it is followed only from a
+class in the same directory. A value that is computed, or passed in by a caller, is not
+found in any language.
 
-Algorithms outside the registry are not reported, among them Whirlpool, SEED, ARIA, SHA-512/256 and the
-GOST ciphers and hashes. HQC is not there because NIST has not published its standard yet. In
+Algorithms outside the registry, such as Whirlpool, are unresolved when a known call names
+them and not reported otherwise. HQC is not there because NIST has not published its standard yet. In
 configuration, keyword groups such as `HIGH` are listed as unresolved, because the installed
 OpenSSL decides what they mean. Software defaults that are never written down are not found.
 

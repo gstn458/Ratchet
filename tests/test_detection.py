@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import ratchet
 
@@ -201,6 +202,99 @@ class Regressions(unittest.TestCase):
         self.assertEqual([f.label for f in scan.findings], ["RSA-2048"])
         self.assertEqual([path for path, _ in scan.skipped], ["a.py"])
 
+    def scan_tree(self, files, **options):
+        """{path: labels} for a directory holding these files."""
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in files.items():
+                os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+                with open(os.path.join(root, name), "w") as fh:
+                    fh.write(text)
+            found = {}
+            for f in ratchet.walk(root, **options).findings:
+                found.setdefault(f.path, []).append(f.label)
+            return found
+
+    def test_go_constants_from_other_files(self):
+        use = 'package a\nimport (\n"crypto/rsa"\n"example.com/m/conf"\n"other.org/x/conf2"\n)\n'
+        self.assertEqual(self.scan_tree({
+            "go.mod": "module example.com/m\n",
+            "conf/conf.go": "package conf\nconst Bits = 4096\n",
+            "a/const.go": "package a\nconst (\n\tsize = 3072\n)\nvar loose = 1024\n",
+            "a/same.go": use + "func f() { rsa.GenerateKey(r, size) }\n",
+            "a/package.go": use + "func f() { rsa.GenerateKey(r, conf.Bits) }\n",
+            "a/param.go": use + "func f(size int) { rsa.GenerateKey(r, size) }\n",
+            "a/local.go": use + "func f() { size, err := g(); rsa.GenerateKey(r, size) }\n",
+            "a/var.go": use + "func f() { rsa.GenerateKey(r, loose) }\n",
+            "a/foreign.go": use + "func f() { rsa.GenerateKey(r, conf2.Bits) }\n",
+        }), {"a/same.go": ["RSA-3072"], "a/package.go": ["RSA-4096"], "a/param.go": ["RSA"],
+             "a/local.go": ["RSA"], "a/var.go": ["RSA"], "a/foreign.go": ["RSA"]})
+
+    def test_c_macros_from_included_headers(self):
+        call = "void f(void) { RSA_generate_key_ex(r, BITS, e, 0); }\n"
+        self.assertEqual(self.scan_tree({
+            "include/conf.h": "#define BITS 3072\nstatic int LOOSE = 1024;\n",
+            "src/a.c": '#include "conf.h"\n' + call,
+            "src/b.c": call,
+            "src/c.c": '#include "conf.h"\n' + call.replace("BITS", "LOOSE"),
+        }), {"src/a.c": ["RSA-3072"], "src/b.c": ["RSA"], "src/c.c": ["RSA"]})
+
+    def test_java_constants_from_other_classes(self):
+        def use(imports, value, alg='"RSA"'):
+            return (f"package com.x.app;\n{imports}\nclass A {{ void f() {{ KeyPairGenerator g = "
+                    f"KeyPairGenerator.getInstance({alg}); g.initialize({value}); }} }}\n")
+        self.assertEqual(self.scan_tree({
+            "src/com/x/conf/Keys.java": 'package com.x.conf;\nclass Keys { static final int BITS = 3072; '
+                                        'static final String ALG = "DSA"; static int loose = 1; }\n',
+            "src/com/x/app/Near.java": "class Near { public static final int BITS = 4096; }\n",
+            "src/com/x/app/A.java": use("import com.x.conf.Keys;", "Keys.BITS"),
+            "src/com/x/app/B.java": use("", "Near.BITS"),
+            "src/com/x/app/C.java": use("import static com.x.conf.Keys.BITS;", "BITS"),
+            "src/com/x/app/D.java": use("import com.x.conf.Keys;", "Keys.BITS", "Keys.ALG"),
+            "src/com/x/app/E.java": use("", "Keys.BITS"),
+        }), {"src/com/x/app/A.java": ["RSA-3072"], "src/com/x/app/B.java": ["RSA-4096"],
+             "src/com/x/app/C.java": ["RSA-3072"], "src/com/x/app/D.java": ["DSA-3072"],
+             "src/com/x/app/E.java": ["RSA"]})
+
+    def test_js_constants_from_other_modules(self):
+        crypto = "const crypto = require('crypto');\n"
+        self.assertEqual(self.scan_tree({
+            "lib/conf.js": "const ALG = 'md5';\nlet other = 'sha1';\nother = x;\nmodule.exports = { ALG };\n",
+            "lib/conf2/index.ts": "export const ALG = 'sha1';\n",
+            "lib/a.js": crypto + "const { ALG } = require('./conf');\ncrypto.createHash(ALG);\n",
+            "lib/b.js": crypto + "const conf = require('./conf.js');\ncrypto.createHash(conf.ALG);\n",
+            "lib/c.ts": "import crypto from 'crypto';\nimport { ALG } from './conf2';\ncrypto.createHash(ALG);\n",
+            "lib/d.js": crypto + "const { ALG } = require('conf');\ncrypto.createHash(ALG);\n",
+        }), {"lib/a.js": ["MD5"], "lib/b.js": ["MD5"], "lib/c.ts": ["SHA-1"], "lib/d.js": ["UNRESOLVED"]})
+
+    def test_rust_constants_from_other_modules(self):
+        self.assertEqual(self.scan_tree({
+            "src/lib.rs": "mod conf;\n",
+            "src/conf.rs": "pub const BITS: usize = 3072;\n",
+            "src/net/a.rs": "use rsa::RsaPrivateKey;\nuse crate::conf::BITS;\nfn f() { RsaPrivateKey::new(&mut r, BITS); }\n",
+            "src/net/b.rs": "use rsa::RsaPrivateKey;\nfn f() { RsaPrivateKey::new(&mut r, crate::conf::BITS); }\n",
+            "src/net/c.rs": "use rsa::RsaPrivateKey;\nfn f() { RsaPrivateKey::new(&mut r, BITS); }\n",
+        }), {"src/net/a.rs": ["RSA-3072"], "src/net/b.rs": ["RSA-3072"], "src/net/c.rs": ["RSA"]})
+
+    def test_tfvars_override_defaults(self):
+        main = ('variable "bits" {\n  default = 2048\n}\nresource "tls_private_key" "k" {\n'
+                '  algorithm = "RSA"\n  rsa_bits = var.bits\n}\n')
+        self.assertEqual(self.scan_tree({
+            "a/main.tf": main, "a/terraform.tfvars": "bits = 3072\n",
+            "b/main.tf": main, "b/terraform.tfvars": "bits = 3072\n", "b/x.auto.tfvars": "bits = 4096\n",
+            "c/main.tf": main, "c/prod.tfvars": "bits = 4096\n",
+        }), {"a/main.tf": ["RSA-3072"], "b/main.tf": ["RSA-4096"], "c/main.tf": ["RSA-2048"]})
+
+    def test_parallel_scan_is_the_same(self):
+        files = {f"d{n % 7}/f{n}.py": f"import hashlib, rsa\nrsa.newkeys({1024 + n})\n" for n in range(60)}
+        files["bad.py"] = "def ("
+        serial = self.scan_tree(files)
+        with mock.patch.object(ratchet, "PARALLEL_FROM", 1):
+            self.assertEqual(list(self.scan_tree(files, jobs=3).items()), list(serial.items()))
+        with mock.patch.object(ratchet, "PARALLEL_FROM", 1), \
+                mock.patch("concurrent.futures.ProcessPoolExecutor", side_effect=OSError):
+            self.assertEqual(self.scan_tree(files, jobs=3), serial)
+        self.assertEqual(len(serial), 60)
+
     def test_vendored_code_is_opt_in(self):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "vendor"))
@@ -234,7 +328,7 @@ class Registry(unittest.TestCase):
                                         "SM2", "GOST-34.10"})
         self.assertEqual(by["safe"], {"ML-KEM", "ML-DSA", "SLH-DSA", "LMS", "XMSS"})
         weak = {k for k, v in ratchet.ALGORITHMS.items() if v["classical"] == "broken" and "protocol" not in v}
-        self.assertEqual(weak, {"MD5", "SHA-1", "DES", "3DES", "RC4", "MD2", "MD4", "Blowfish", "RC2", "CAST5", "IDEA"})
+        self.assertEqual(weak, {"MD5", "SHA-1", "DES", "3DES", "RC4", "MD2", "MD4", "Blowfish", "RC2", "CAST5", "IDEA", "Magma"})
 
 
 if __name__ == "__main__":

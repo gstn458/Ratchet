@@ -1,0 +1,44 @@
+# Pushing a tag vX.Y.Z drafts a GitHub release. A person reads the draft and publishes it.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: The tag matches the version, is on main and has release notes
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(python -c 'import ratchet; print(ratchet.VERSION)')"
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+          python tools/release_notes.py "$GITHUB_REF_NAME" > /dev/null
+      - run: python -m unittest discover -s tests -t .
+      - run: pip install build && python -m build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 tools/release_notes.py "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "Ratchet $GITHUB_REF_NAME" --notes-file notes.md

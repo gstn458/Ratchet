@@ -258,6 +258,70 @@ class Triage(TempRepo):
         self.assertIn("pip install anthropic", err)
 
 
+class IgnoreFile(unittest.TestCase):
+    FILES = {"a.py": "import rsa, hashlib\nrsa.newkeys(2048)\nhashlib.md5()\n",
+             "docs/b.py": "import rsa\nrsa.newkeys(1024)\n",
+             "old/c.py": "import rsa\nrsa.newkeys(1024)  # ratchet: accept in source\nrsa.newkeys(512)\n"}
+
+    def scan(self, rules, *options):
+        with tempfile.TemporaryDirectory() as root:
+            for name, text in {**self.FILES, ".ratchetignore": rules}.items():
+                os.makedirs(os.path.dirname(os.path.join(root, name)), exist_ok=True)
+                with open(os.path.join(root, name), "w") as fh:
+                    fh.write(text)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = ratchet.main([root, "--sarif", os.path.join(root, "s"), "--cbom", os.path.join(root, "c"),
+                                     "--markdown", os.path.join(root, "m"), *options])
+            text = {}
+            for name in "scm":
+                if os.path.exists(os.path.join(root, name)):
+                    with open(os.path.join(root, name)) as fh:
+                        text[name] = fh.read()
+            return code, out.getvalue(), err.getvalue(), text
+
+    def test_rules(self):
+        rules = ("# comment\n\nskip docs/ -- samples | not shipped\naccept rsa old/** -- being removed\n"
+                 "accept MD5 nowhere/* -- typo\n")
+        code, out, _, text = self.scan(rules, "--fail-on-vulnerable")
+        self.assertEqual(code, 1)       # a.py is not covered
+        self.assertNotIn("docs/b.py", out)
+        self.assertIn("skip docs/   1 file skipped   samples | not shipped", out)
+        self.assertIn("accept RSA old/**   1 finding accepted   being removed", out)
+        self.assertIn("accept MD5 nowhere/*   matched nothing", out)
+        self.assertIn("samples \\| not shipped", text["m"])
+        kinds = sorted(s["kind"] for r in json.loads(text["s"])["runs"][0]["results"] for s in r.get("suppressions", []))
+        self.assertEqual(kinds, ["external", "inSource"])
+        rules_in_bom = [p["value"] for p in json.loads(text["c"])["metadata"]["properties"]
+                        if p["name"] == "ratchet:ignore_rule"]
+        self.assertEqual(len(rules_in_bom), 3)
+
+    def test_gate_passes_once_everything_is_accepted(self):
+        self.assertEqual(self.scan("accept RSA * -- lab only\n", "--fail-on-vulnerable")[0], 0)
+
+    def test_a_bad_rule_stops_the_scan(self):
+        for rule in ("skip docs", "skip docs -- ", "docs/ -- why", "accept RSAA * -- why", "accept RSA -- why",
+                     "skip a b -- why"):
+            code, _, err, text = self.scan("# first\n" + rule + "\n")
+            self.assertEqual(code, 2, rule)
+            self.assertIn(".ratchetignore line 2", err)
+            self.assertEqual(text, {})
+
+
+class Baseline(unittest.TestCase):
+    def test_warns_when_another_version_wrote_it(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "b.json")
+            for version, warned in (("0.1.0", True), (ratchet.VERSION, False)):
+                with open(path, "w") as fh:
+                    json.dump({"bomFormat": "CycloneDX", "components": [], "metadata": {
+                        "tools": {"components": [{"name": "ratchet", "version": version}]}}}, fh)
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    ratchet.main([root, "--baseline", path])
+                self.assertEqual("warning" in err.getvalue(), warned)
+
+
 class Terminal(unittest.TestCase):
     def test_characters_the_terminal_cannot_show(self):
         with tempfile.TemporaryDirectory() as root:
@@ -270,6 +334,13 @@ class Terminal(unittest.TestCase):
 
 
 class Docs(unittest.TestCase):
+    def test_changelog_covers_this_version(self):
+        root = os.path.dirname(os.path.abspath(ratchet.__file__))
+        run = subprocess.run([sys.executable, os.path.join(root, "tools", "release_notes.py"), "v" + ratchet.VERSION],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("## 0.3.0", run.stdout)
+
     def test_readme_covers_every_option(self):
         with open(os.path.join(FIXTURES, "..", "..", "README.md"), encoding="utf-8") as fh:
             readme = fh.read()
