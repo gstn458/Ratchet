@@ -16,6 +16,12 @@ The release workflow uses the section for a version as that release's notes.
   Node's one-shot `sign` and `verify`.
 - SM2, SM3, SM4, SEED, ARIA, CAST5, IDEA, Salsa20, SHA-512/256, LMS, XMSS, and the GOST
   signatures, hash and ciphers.
+- Passkey algorithms, by the names and numbers that WebAuthn libraries use, in every language.
+- In PHP: phpseclib 2, 3 and 4 with its classes imported under any name, its ciphers, hashes and
+  key sizes, cose-lib, and `openssl_pkey_new` with no settings or with settings held elsewhere.
+- PHP after a heredoc that contains a quote, or a string that contains `?>`, and Scala and Kotlin
+  after a raw string that ends in a quote. Ratchet used to miss the rest of such a file.
+- Keys for Web Push are reported as ECDH, not ECDSA.
 - Cipher keywords such as `HIGH` are listed as unresolved.
 - `--include-vendored` scans `vendor`, `node_modules` and `site-packages`.
 

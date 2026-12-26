@@ -723,7 +723,7 @@ def curve_alg(s, role="ECDSA"):
 
 def ec_role(text):
     """A bare EC key can sign or agree. Decide from what else the file does."""
-    agrees = re.search(r"\bECDH|KeyAgreement|diffieHellman|createECDH", text)
+    agrees = re.search(r"\bECDH|\becdh_|p256dh|KeyAgreement|diffieHellman|createECDH", text)
     signs = re.search(r"ECDSA|createSign|createVerify", text)
     return "ECDH" if agrees and not signs else "ECDSA"
 
@@ -805,6 +805,38 @@ JOSE = {
 for _n in ("256", "384", "512"):
     JOSE["RS" + _n] = JOSE["PS" + _n] = [("RSA", None)]
     JOSE["HS" + _n] = [("HMAC", "SHA-" + _n)]
+
+
+# The same algorithms as WebAuthn and COSE number and name them (RFC 9053, RFC 8812, RFC 9864, RFC 9964).
+COSE_NUMBERS = {
+    -7: "ES256", -35: "ES384", -36: "ES512", -47: "ES256K", -9: "ES256", -51: "ES384", -52: "ES512",
+    -257: "RS256", -258: "RS384", -259: "RS512", -37: "PS256", -38: "PS384", -39: "PS512", -65535: "RS1",
+    -8: "EdDSA", -19: "EdDSA", -53: "Ed448", -48: "ML-DSA-44", -49: "ML-DSA-65", -50: "ML-DSA-87",
+}
+_COSE_NAME = (r"ESP?(?:256|384|512)|ES256K|[RP]S(?:256|384|512)|ES521|(?:INSECURE_)?RS1|(?i:EdDSA|Ed25519|Ed448)|ML_?DSA_?(?:44|65|87)"
+              r"|ECDSA(?:_W)?_SHA_?(?:256|384|512)|RSASSA_(?:PKCS1_[vV]1_5|PSS)_SHA_?(?:1|256|384|512)")
+_COSE_REFERENCE = re.compile(rf"(?:\b(?=\w{{0,60}}?(?:COSE|Cose|cose))\w+(?:\.|::)(?:Algorithm(?:\.|::))?(?:Alg)?"
+                             rf"|\bCOSE_(?:ALGORITHM_)?|\biana::Algorithm::)({_COSE_NAME})\b")
+
+
+def cose_alg(s):
+    """An algorithm by its COSE name, such as ES256, RS1 or ECDSA_SHA_256, or by its number."""
+    if isinstance(s, int):
+        return cose_alg(COSE_NUMBERS[s]) if s in COSE_NUMBERS else []
+    name = {"ES521": "ES512", "INSECURE_RS1": "RS1"}.get(s) or re.sub(r"^ESP", "ES", s)     # webauthn-rs has these two
+    if name in JOSE:
+        return JOSE[name]
+    if name == "RS1" or re.match(r"RSASSA_.*SHA_?1$", name):
+        return [("RSA", None), ("SHA-1", None)]
+    if name.startswith("RSASSA_"):
+        return [("RSA", None)]
+    m = re.match(r"ECDSA.*?(\d+)$", name)
+    if m:
+        return JOSE["ES" + m.group(1)]
+    m = re.match(r"ML[-_]?DSA[-_]?(\d+)$", name)
+    if m:
+        return [("ML-DSA", m.group(1))]
+    return {"eddsa": [("Ed25519", None)], "ed25519": [("Ed25519", None)], "ed448": [("Ed448", None)]}.get(name.lower(), [])
 
 
 def cloud_alg(s):
@@ -1364,6 +1396,9 @@ class PyVisitor(ast.NodeVisitor):
             self._add(PY_SSL[name], node, kind="reference")
         for algo, params in py_hash(name):
             self._add(algo, node, params, kind="reference")
+        m = _COSE_REFERENCE.fullmatch(".".join(name.split(".")[-2:]))
+        for algo, params in cose_alg(m.group(1)) if m else []:
+            self._add(algo, node, params, kind="reference")
 
     def visit_Attribute(self, node):
         self._reference(node)
@@ -1376,6 +1411,18 @@ class PyVisitor(ast.NodeVisitor):
         if isinstance(node.value, str) and len(node.value) < 80:
             for algo, params in literal_alg(node.value):
                 self._add(algo, node, params, kind="name")
+
+    def visit_Dict(self, node):
+        """{"type": "public-key", "alg": -7}, as WebAuthn asks for a passkey."""
+        items = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+        if "alg" in items and self._value(items.get("type")) == "public-key":
+            try:
+                number = ast.literal_eval(items["alg"])
+            except ValueError:
+                number = None
+            for algo, params in cose_alg(number) if isinstance(number, int) else []:
+                self._add(algo, items["alg"], params, kind="reference")
+        self.generic_visit(node)
 
     def finish(self):
         """An import is only worth reporting when nothing better turned up for it."""
@@ -1407,9 +1454,12 @@ def scan_python(path, source, root=None):
 _COMMENT = r"//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)"
 _QUOTED = r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
 _JS_REGEX = r"(?<=[=(,:;!&|?{}\[\n])[ \t]*/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[a-z]*"
+_PHP_STRING = (r"\"(?:\\[\s\S]|[^\"\\])*\"|'(?:\\[\s\S]|[^'\\])*'"
+               r"|<<<[ \t]*(?P<q>[\"']?)(?P<tag>[A-Za-z_]\w*)(?P=q)[ \t]*\r?\n[\s\S]*?(?:^[ \t]*(?P=tag)\b|\Z)")
 LEXERS = {
     "go": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>`[^`]*`|{_QUOTED})"),
-    "java": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"\"\"|{_QUOTED})"),
+    # In Scala and Kotlin, quotes just before the closing three belong to the string.
+    "java": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"{{3,}}|{_QUOTED})"),
     "js": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>`(?:\\.|[^`\\])*`|{_QUOTED}|{_JS_REGEX})"),
     "c": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"\"\"|{_QUOTED})"),
     "cs": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>\"\"\"[\s\S]*?\"\"\"|(?<=@)\"(?:\"\"|[^\"])*\"|{_QUOTED})"),
@@ -1417,7 +1467,7 @@ LEXERS = {
     "rust": re.compile(rf"(?P<c>{_COMMENT})|(?P<s>(?<=r)\"[^\"]*\"|(?<=#)\"[\s\S]*?\"(?=#)|\"(?:\\[\s\S]|[^\"\\])*\""
                        r"|'(?:\\(?:u\{[^}]*\}|x[0-9a-fA-F]{2}|.)|[^'\\\n])')"),
     "ruby": re.compile(rf"(?P<c>#[^\n]*|^=begin\b[\s\S]*?^=end\b)|(?P<s>{_QUOTED})", re.M),
-    "php": re.compile(rf"(?P<c>{_COMMENT}|#(?!\[)[^\n]*)|(?P<s>\"(?:\\[\s\S]|[^\"\\])*\"|'(?:\\[\s\S]|[^'\\])*')"),
+    "php": re.compile(rf"(?P<c>{_COMMENT}|#(?!\[)[^\n]*)|(?P<s>{_PHP_STRING})", re.M),
     "hcl": re.compile(rf"(?P<c>{_COMMENT}|#[^\n]*)|(?P<s>\"(?:\\.|[^\"\\\n])*\")"),
 }
 
@@ -1598,6 +1648,7 @@ class Source:
         assigned = Counter(re.findall(r"(?<![\w.])(\w+)\s*:?=(?!=)", self.bare)) if found else {}
         return {name: values.pop() for name, values in found.items() if len(values) == 1 and assigned[name] <= 1}
 
+    functions = None    # where each starts, found by php_function
     root = None     # the scanned directory, set by scan_file. Other files are only read under it.
 
     def argument(self, begin, end):
@@ -1756,6 +1807,19 @@ class Source:
         for offset, value in self.strings:
             if len(value) < 80:
                 self.add_all(literal_alg(value), offset, "name")
+        self._scan_cose()
+
+    def _scan_cose(self):
+        """Passkey algorithms: COSEAlgorithmIdentifier.ES256, COSE_ALGORITHM_RS256, { type: "public-key", alg: -7 }."""
+        for m in _COSE_REFERENCE.finditer(self.bare):
+            line = self.bare[self.bare.rfind("\n", 0, m.start()) + 1:m.start()]
+            self.add_all(cose_alg(m.group(1)), m.start(1), "import" if re.match(r"\s*import\b", line) else "reference")
+        if re.search(r"pubKeyCredParams|[\"']public-key[\"']|\bsupportedAlgorithmIDs\b|\bkty[\"']?\s*(?::|=>)\s*\d", self.code):
+            for m in re.finditer(r"\balg[\"']?\s*(?::|=>)\s*(-\d{1,5})\b", self.code):
+                self.add_all(cose_alg(int(m.group(1))), m.start(), "reference")
+            for m in self.find(r"\bsupportedAlgorithmIDs\s*:\s*\[([-\d,\s]*)\]"):
+                for n in re.finditer(r"-\d{1,5}", m.group(1)):
+                    self.add_all(cose_alg(int(n.group(0))), m.start(1) + n.start(), "reference")
 
 
 # ---------------------------------------------------------------------------
@@ -2783,16 +2847,187 @@ def scan_ruby(path, text):
 # ---------------------------------------------------------------------------
 
 _PHP = r"(?<![\w>:$\\])(?<!function )\\?"
+_PHP_CURVE = r"['\"]curve_name['\"]\s*(?:=>|\]\s*=)\s*['\"](\w+)"
+_PHP_BITS = r"['\"]private_key_bits['\"]\s*(?:=>|\]\s*=)\s*(\$?\w+)"
+
+
+_PHP_CLASS = r"\\?[A-Za-z_][\w\\]*"
+PHPSECLIB = {"RSA": "RSA", "DSA": "DSA", "EC": "EC", "DH": "DH", "RC4": "RC4", "RC2": "RC2", "DES": "DES",
+             "TripleDES": "3DES", "AES": "AES", "Rijndael": "AES", "Blowfish": "Blowfish",
+             "ChaCha20": "ChaCha20", "Salsa20": "Salsa20"}
+
+
+_PHP_OPEN = re.compile(r"<\?(?:php\b|=)", re.I)
+# A closing tag counts inside a one-line comment, but not in a string or a block comment.
+_PHP_CLOSE = re.compile(rf"/\*[\s\S]*?(?:\*/|\Z)|(?://|#(?!\[))(?:(?!\?>)[^\n])*|{_PHP_STRING}|(?P<close>\?>)", re.M)
+
+
+def php_code(text):
+    """Only what is inside the PHP tags. The rest is HTML, where an apostrophe opens nothing."""
+    out, end = [], 0
+    while True:
+        tag = _PHP_OPEN.search(text, end)
+        if not tag:
+            return "".join(out) + _blank(text[end:])
+        close = next((m for m in _PHP_CLOSE.finditer(text, tag.end()) if m.group("close")), None)
+        stop = close.start() if close else len(text)
+        out += [_blank(text[end:tag.end()]), text[tag.end():stop]]
+        end = stop
+
+
+def php_uses(src):
+    """[(local name, full class name, offset)] from `use A\\B as C;` and `use A\\{B, C as D};`"""
+    uses = []
+    for m in src.find(r"(?m)^[ \t]*use\s+\\?([\w\\]+?)(?:\s+as\s+(\w+)|\\\{([^{}]*)\})?\s*;"):
+        for item in m.group(3).split(",") if m.group(3) else [None]:
+            name, alias = m.group(1), m.group(2)
+            if item is not None:
+                part = re.fullmatch(r"\s*([\w\\]+)(?:\s+as\s+(\w+))?\s*", item)
+                if not part:
+                    continue
+                name, alias = f"{name}\\{part.group(1)}", part.group(2)
+            uses.append((alias or name.rsplit("\\", 1)[-1], name, m.start(1)))
+    return uses
+
+
+def php_function(src, offset):
+    """Where the function around offset starts. Never far back, so that a hostile file stays quick to read."""
+    if src.functions is None:
+        src.functions = [m.start() for m in src.find(r"\bfunction\b")]
+    i = bisect.bisect_right(src.functions, offset)
+    return max(src.functions[i - 1] if i else 0, offset - 10000)
+
+
+def php_block(src, start):
+    """The code from start to the end of the first {} block after it."""
+    begin = src.bare.find("{", start)
+    depth = 0
+    for i in range(begin, min(len(src.bare), begin + 6000)) if begin >= 0 else ():
+        depth += {"{": 1, "}": -1}.get(src.bare[i], 0)
+        if not depth:
+            return src.code[begin:i]
+    return ""
+
+
+def php_size(src, value, offset):
+    """A key size: a number, or the smallest one that this function gives the variable."""
+    if value and re.fullmatch(r"\$\w+", value):
+        before = src.bare[php_function(src, offset):offset]
+        given = re.findall(rf"{re.escape(value)}\s*=(?![=>])([^;,]*)", before)
+        sizes = [int(n) for text in given for n in re.findall(r"\b(\d{3,5})\b", text)]
+        return str(min(sizes)) if sizes else None
+    return digits(value)
+
+
+def php_options(src, arg, offset):
+    """The array passed as an argument, following a variable, constant or method of this file. None when not found."""
+    if re.match(r"\[|array\b", arg):
+        return arg
+    variable = re.fullmatch(r"\$(\w+)", arg)
+    member = re.fullmatch(r"\$this->(\w+)|(?:self|static)::\$?(\w+)", arg)
+    found = []
+    if variable:
+        begin = php_function(src, offset)
+        for m in re.finditer(rf"\${variable.group(1)}\s*(?:\[[^\]]*\]\s*)?=(?![=>])", src.bare[begin:offset]):
+            start = begin + m.start()
+            end = src.bare.find(";", start, offset)
+            found.append(src.code[start:end if end >= 0 else offset])
+    elif member:
+        name = member.group(1) or member.group(2)
+        for m in itertools.islice(src.find(rf"(?:\$|->|\bconst\s+(?:\w+\s+)?){name}\s*(?:\[[^\]]*\]\s*)?=(?![=>])"), 10):
+            end = src.bare.find(";", m.end())
+            found.append(src.code[m.start():end if end >= 0 else m.end()])
+    text = "\n".join(found) or arg
+    for m in itertools.islice(re.finditer(r"(?:\$this->|\b(?:self|static)::)(\w+)\s*\(", text), 10):
+        for declared in itertools.islice(src.find(rf"\bfunction\s+{m.group(1)}\s*\("), 1):
+            found.append(php_block(src, declared.end()))
+    return "\n".join(found) if re.search(r"\[|\barray\b", "\n".join(found)) else None
+
+
+def scan_openssl_pkey_new(src):
+    """openssl_pkey_new makes an RSA key unless its options say otherwise."""
+    for m, args in itertools.islice(src.calls(_PHP + r"openssl_pkey_new"), 500):
+        options = php_options(src, args[0], m.start()) if args else ""
+        if "OPENSSL_KEYTYPE_" in (options if options is not None else src.code):
+            continue        # reported where the type is
+        if options is None or re.search(r"['\"]private_key_type['\"]", options):
+            src.unresolved(m.start(), "openssl_pkey_new")
+            continue
+        # A key given by its numbers sits under the name of its algorithm. Branches may give different ones.
+        parts = set(re.findall(r"['\"](rsa|dsa|dh|ec|x25519|x448|ed25519|ed448)['\"]\s*=>", options))
+        curve = re.search(_PHP_CURVE, options)
+        for part in sorted(parts - {"rsa"}):
+            src.add_all([(algo, curve_name(curve.group(1)) if curve and part == "ec" else params)
+                         for algo, params in key_type_alg(part, ec_role(src.code))], m.start())
+        if parts and "rsa" not in parts:
+            continue
+        size = re.search(_PHP_BITS, options)
+        src.add("RSA", m.start(), php_size(src, size.group(1), m.start()) if size else None)
+
+
+def scan_phpseclib(src, uses):
+    role = ec_role(src.code)
+    # phpseclib's own files, and version 1, use the classes without importing them.
+    classes = {"RSA": "RSA", "DSA": "DSA", "EC": "EC"}
+    classes.update({f"Crypt_{name}": name for name in PHPSECLIB})
+    imported = {}
+    for local, name, offset in uses:
+        m = re.fullmatch(r"phpseclib[34]?\\Crypt\\(\w+)(\\\w+)*", name)
+        if m and not m.group(2):
+            classes[local] = m.group(1)
+        else:
+            classes.pop(local, None)
+        if m and m.group(1) in PHPSECLIB:
+            imported.setdefault(PHPSECLIB[m.group(1)], offset)
+    reported = set()
+
+    def resolve(name):
+        full = re.fullmatch(r"\\?phpseclib[34]?\\Crypt\\(\w+)", name)
+        return full.group(1) if full else classes.get(name.lstrip("\\"))
+
+    def report(m, name, params=None):
+        algo = PHPSECLIB[name]
+        reported.add(algo)
+        src.add(role if algo == "EC" else algo, m.start(), params)
+
+    for m in src.find(rf"\bnew\s+({_PHP_CLASS})"):
+        name = resolve(m.group(1))
+        if name == "Hash":
+            args = src.arguments(m.end() + 1) if src.bare[m.end():m.end() + 1] == "(" else []
+            src.add_all(hash_alg(src.literal(args[0]) or "") if args else [], m.start())
+        elif name in PHPSECLIB:
+            report(m, name)
+    for m, args in src.calls(rf"(?<![\w\\>:$])({_PHP_CLASS})::(create\w+|load\w*)"):
+        name = resolve(m.group(1))
+        if name == "PublicKeyLoader":
+            src.unresolved(m.start(), "PublicKeyLoader: the key decides RSA, DSA or EC")
+        elif name == "EC":
+            curve = src.literal(args[0]) if args and m.group(2) == "createKey" else None
+            reported.add("EC")
+            src.add_all((curve_alg(curve, role) if curve else []) or [(role, None)], m.start())
+        elif name in PHPSECLIB and m.group(2) == "createKey":
+            report(m, name, php_size(src, args[0], m.start()) if args else "2048" if name == "RSA" else None)
+        elif name in PHPSECLIB:
+            report(m, name)
+    if re.search(r"\bphpseclib\\Crypt\\RSA\b|\bCrypt_RSA\b", src.bare):
+        for m, args in src.calls(r"->createKey"):       # versions 1 and 2, where the default is 1024 bits
+            src.add("RSA", m.start(), php_size(src, args[0], m.start()) if args else "1024")
+    for m, args in src.calls(r"->(?:with|set)(?:MGF)?Hash"):
+        name = src.literal(args[0]) if args else None
+        src.add_all(hash_alg(name) if name else [], m.start())
+    for m, args in src.calls(r"->setPassword"):
+        if len(args) > 1 and (src.literal(args[1]) or "").startswith("pbkdf"):
+            name = src.literal(args[2]) if len(args) > 2 else "sha1"
+            src.add_all(hmac_alg(name) if name else [], m.start())
+    for algo, offset in imported.items():
+        if algo not in reported:
+            src.add(role if algo == "EC" else algo, offset, kind="import")
 
 
 def scan_php(path, text):
-    # Only what is inside the PHP tags. The rest is HTML, where an apostrophe opens nothing.
-    out, end = [], 0
-    for m in re.finditer(r"<\?(?:php\b|=)([\s\S]*?)(?:\?>|\Z)", text, re.I):
-        out += [_blank(text[end:m.start(1)]), m.group(1)]
-        end = m.end(1)
-    src = Source(path, "".join(out) + _blank(text[end:]), "php")
+    src = Source(path, php_code(text), "php")
     src.raw = text.split("\n")
+    uses = php_uses(src)
 
     for m, args in src.calls(_PHP + r"(md5|sha1)(?:_file)?"):
         if args:
@@ -2807,10 +3042,11 @@ def scan_php(path, text):
         # The options are an array, and the size is usually in the same one.
         near = src.code[max(0, m.start() - 300):m.end() + 300]
         algo = ec_role(src.code) if m.group(1) == "EC" else m.group(1)
-        size = re.search(r"['\"]private_key_bits['\"]\s*(?:=>|\]\s*=)\s*(\d+)", near)
-        curve = re.search(r"['\"]curve_name['\"]\s*(?:=>|\]\s*=)\s*['\"](\w+)", near)
+        size = re.search(_PHP_BITS, near)
+        curve = re.search(_PHP_CURVE, near)
         src.add(algo, m.start(), curve_name(curve.group(1)) if curve and m.group(1) == "EC"
-                else size.group(1) if size and m.group(1) != "EC" else None)
+                else php_size(src, size.group(1), m.start()) if size and m.group(1) != "EC" else None)
+    scan_openssl_pkey_new(src)
     for m in src.find(_PHP + r"openssl_(?:public|private)_(?:en|de)crypt\s*\("):
         src.add("RSA", m.start())
     for m, args in src.calls(_PHP + r"(openssl_sign|openssl_verify)"):
@@ -2830,12 +3066,26 @@ def scan_php(path, text):
                     or ([("Ed25519", None)] if name == "sign" else [("X25519", None)] if name == "scalarmult"
                         else [("AES", "256")] if "aes" in name else [("ChaCha20", None)]), m.start())
     if "phpseclib" in src.code:
-        for m, args in src.calls(r"(?<![\w\\>:$])(RSA|DSA|EC)::createKey"):
-            name = src.literal(args[0]) if args else None
-            if m.group(1) == "EC":
-                src.add_all((curve_alg(name) if name else []) or [("ECDSA", None)], m.start())
-            else:
-                src.add(m.group(1), m.start(), digits(args[0]) if args else None)
+        scan_phpseclib(src, uses)
+    # web-auth/cose-lib and web-token/jwt-framework have a class for each algorithm.
+    classes = {}
+    for local, name, offset in uses:
+        m = re.match(r"(?:Cose\\Algorithm|Jose\\Component\\Signature\\Algorithm)\\(?:\w+\\)*(\w+)$", name)
+        if m and cose_alg(m.group(1)):
+            classes[local] = cose_alg(m.group(1)), offset
+    used = set()
+    for m in src.find(rf"\bnew\s+({_PHP_CLASS})|(?<![\w\\>:$])({_PHP_CLASS})::(?!class\b)\w") if classes else ():
+        local = m.group(1) or m.group(2)
+        if local in classes:
+            used.add(local)
+            src.add_all(classes[local][0], m.start())
+    for local, (algs, offset) in classes.items():
+        if local not in used:
+            src.add_all(algs, offset, "import")
+    for m in src.find(r"\bSignatureAlgorithm::(RSA|ECDSA|DSA)_(?:\w+_)?SHA_?(1|224|256|384|512)\b"):
+        src.add(m.group(1), m.start(), kind="reference")
+        if m.group(2) == "1":
+            src.add("SHA-1", m.start(), kind="reference")
     modexp(src, _PHP + r"(?:gmp_powm|bcpowmod)\s*\(")
     src.scan_literals()
     scan_commands(src)

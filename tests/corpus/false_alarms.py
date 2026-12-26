@@ -6,7 +6,8 @@ judged.json holds a random sample of Ratchet's findings in 24 public repositorie
 not used to write or tune its rules, each pinned to a commit. "V" lines are findings that would
 fail a build, up to 10 for each repository. "B" lines are algorithms that are already broken,
 such as MD5, up to 5 for each. The rules for judging were written down before the sample was
-drawn, and no detection rule was changed until every finding had been judged.
+drawn, and no detection rule was changed until every finding had been judged. Rules added later
+are not covered.
 
 RIGHT       the algorithm is used, accepted, configured, stored as a key, or named as a choice
 WRONG-ALGO  it is cryptography, but not that algorithm

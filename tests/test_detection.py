@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -100,6 +101,18 @@ class Fixtures(unittest.TestCase):
 class Regressions(unittest.TestCase):
     def labels(self, name, text):
         return sorted(f.label for f in scan_text(name, text).findings)
+
+    def test_hostile_files_stay_quick(self):
+        php = "<?php\nuse phpseclib3\\Crypt\\RSA;\n"
+        cases = [(ratchet.scan_php, php + "<<<A\n" * 20000),
+                 (ratchet.scan_php, php + "".join(f"use phpseclib3\\Crypt\\RSA as R{i};\n" for i in range(5000)) + "new R1();" * 3000),
+                 (ratchet.scan_php, php + "function f(){" + "$b=1024;RSA::createKey($b);openssl_pkey_new($b);" * 2000),
+                 (ratchet.scan_java, "cose" * 40000)]
+        for scan, text in cases:
+            with self.subTest(text[:60]):
+                start = time.perf_counter()
+                scan("/nowhere/a", text)
+                self.assertLess(time.perf_counter() - start, 10)      # well under a second, unless it is quadratic
 
     def test_import_is_reported_only_without_a_call(self):
         kinds = [f.kind for f in scan_text("a.go", 'import "crypto/rsa"\n\nvar k *rsa.PublicKey\n').findings]

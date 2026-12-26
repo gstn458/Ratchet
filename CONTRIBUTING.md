@@ -63,8 +63,8 @@ the result with 1,262 labelled call sites. CI fails when recall drops below 97%.
 label is wrong, correct it in `tests/corpus/labels.json` and say why in the commit message.
 
 `python3 tests/corpus/false_alarms.py` prints the false alarm rate from the judgements in
-`tests/corpus/judged.json`. They describe version 0.4.0 and do not update themselves. To
-measure again, draw a new sample from repositories the rules have not been tuned on.
+`tests/corpus/judged.json`. They describe commit `16b8bcd` and do not update themselves. Later
+rules have been tuned on some of those repositories, so to measure again, draw a new sample from repositories the rules have not been tuned on.
 
 ## Releasing
 

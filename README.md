@@ -41,7 +41,7 @@ result is the same either way.
 | C# | `System.Security.Cryptography`, `SslProtocols`, `SecurityAlgorithms`, BouncyCastle |
 | Java, Kotlin, Scala, Groovy | JCA `getInstance` calls, BouncyCastle, java-jwt, jjwt, Guava and commons-codec hashes |
 | JavaScript, TypeScript, Vue, Svelte | Node `crypto`, WebCrypto, node-rsa, elliptic, noble, forge, crypto-js, tweetnacl |
-| PHP | `hash`, `openssl_*`, `sodium_*`, phpseclib |
+| PHP | `hash`, `openssl_*`, `sodium_*`, phpseclib, cose-lib |
 | Ruby | `OpenSSL`, `Digest`, RbNaCl, ed25519 |
 | Swift | CryptoKit, CommonCrypto, Security framework key types |
 | Keys and certificates | PEM, DER, OpenSSH and JKS, with key sizes and certificate dates |
@@ -50,7 +50,8 @@ result is the same either way.
 | Scripts | `openssl`, `ssh-keygen`, `keytool`, `certbot` and checksum commands in shell scripts, Dockerfiles, Makefiles and CI definitions |
 
 JOSE algorithm names such as `RS256`, and TLS cipher suite names, are recognized in every
-language.
+language. So are the names that passkey libraries use, such as `COSEAlgorithmIdentifier.ES256`.
+So are their numbers, as in `{ type: "public-key", alg: -7 }`.
 
 ## What it found on real repositories
 
@@ -96,9 +97,9 @@ python3 tests/corpus/measure.py --misses
 ```
 
 That is recall on code the rules have been tuned against, so expect less on code nobody has
-looked at. In Nextcloud, which the rules were not tuned on, reading the code by hand turned up
-RSA, RC4 and SHA-1 used through phpseclib, passkey algorithms, and RSA keys made by
-`openssl_pkey_new` with its settings in a variable. Ratchet reports none of those.
+looked at. Reading Nextcloud by hand, before any rule had been tuned on it, turned up 17 lines
+that Ratchet had missed. It now finds 15 of them. The other two are a default and a menu that
+offer a key size of 1,024 bits, and it reports that size where the key is made.
 
 ## How often it is wrong
 
@@ -107,6 +108,11 @@ findings that would fail a build was wrong: 0.5%, with a 95% interval of 0.1% to
 ECDSA for a P-256 key that is used for ECDH. None of 86 sampled findings of MD5, SHA-1 and
 other broken algorithms was wrong. A language model judged them by reading the code, so treat
 the rate as an estimate.
+
+The sample was drawn before the rules for passkeys, phpseclib and `openssl_pkey_new` were
+added, and the wrong finding has since been fixed. Those rules were checked on 18 other
+repositories. They added 1,164 findings there, mostly in passkey libraries, and none was wrong:
+a script compared 1,063 with the name or number on the line, and the other 101 were read.
 
 Right is not the same as worth fixing. Of the 214, 68% were in tests, examples or development
 tools, 6% only defined or converted an algorithm's name, and 7% were in bundled lists of
