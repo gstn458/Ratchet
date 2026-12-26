@@ -96,7 +96,25 @@ python3 tests/corpus/measure.py --misses
 ```
 
 That is recall on code the rules have been tuned against, so expect less on code nobody has
-looked at. It does not measure false positives.
+looked at. In Nextcloud, which the rules were not tuned on, reading the code by hand turned up
+RSA, RC4 and SHA-1 used through phpseclib, passkey algorithms, and RSA keys made by
+`openssl_pkey_new` with its settings in a variable. Ratchet reports none of those.
+
+## How often it is wrong
+
+In 24 public repositories that were not used to write or tune the rules, 1 of 214 sampled
+findings that would fail a build was wrong: 0.5%, with a 95% interval of 0.1% to 2.6%. It named
+ECDSA for a P-256 key that is used for ECDH. None of 86 sampled findings of MD5, SHA-1 and
+other broken algorithms was wrong. A language model judged them by reading the code, so treat
+the rate as an estimate.
+
+Right is not the same as worth fixing. Of the 214, 68% were in tests, examples or development
+tools, 6% only defined or converted an algorithm's name, and 7% were in bundled lists of
+public certificate authorities. Use `--exclude` or `.ratchetignore` to leave those out.
+
+```
+python3 tests/corpus/false_alarms.py
+```
 
 ## In continuous integration
 

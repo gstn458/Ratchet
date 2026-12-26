@@ -33,6 +33,8 @@ The release workflow uses the section for a version as that release's notes.
 - `--baseline` warns when another version of Ratchet wrote the baseline.
 - C code under `#if 0` is not reported.
 - `tests/corpus/measure.py` measures recall on 20 public repositories.
+- `tests/corpus/false_alarms.py` reports the false alarm rate from 300 judged findings in 24
+  other public repositories.
 - Ratchet no longer crashes when the terminal cannot show a character in the scanned code.
 
 A baseline written by an earlier version should be written again.

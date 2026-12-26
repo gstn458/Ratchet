@@ -11,7 +11,7 @@ other elliptic curve algorithms count as each other here: a key's use is often n
 A site labelled UNRESOLVED is cryptography whose algorithm is chosen at run time.
 
 This measures what Ratchet misses. It says nothing about false positives, because Ratchet
-reports kinds of finding that were never labelled.
+reports kinds of finding that were never labelled. For those, see false_alarms.py.
 """
 
 import argparse
